@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">BlueChat</string>
+    <string name="tagline">Mensajería offline por Bluetooth</string>
+    <string name="user_name_label">Tu nombre en BlueChat</string>
+    <string name="edit_name_cd">Editar nombre</string>
+    <string name="help_guide_cd">Guía de conexión</string>
+    <string name="btn_search_devices">Buscar dispositivos</string>
+    <string name="btn_stop_search">Detener búsqueda</string>
+    <string name="btn_wait_connection">Esperar conexión</string>
+    <string name="btn_stop_waiting">Cancelar espera</string>
+    <string name="bt_status_active">Bluetooth activado</string>
+    <string name="bt_status_off">Bluetooth desactivado</string>
+    <string name="bt_status_unavailable">Bluetooth no disponible</string>
+    <string name="bt_status_no_permission">Permisos requeridos</string>
+    <string name="bt_status_waiting">Esperando conexión entrante…</string>
+    <string name="bt_status_connecting">Conectando…</string>
+    <string name="bt_status_connected">Conectado a %1$s</string>
+    <string name="enable_bluetooth">Activar Bluetooth</string>
+    <string name="grant_permissions">Conceder permisos</string>
+    <string name="open_chat">Abrir chat</string>
+    <string name="disconnect">Desconectar</string>
+    <string name="reconnect">Reconectar</string>
+    <string name="section_paired_devices">Dispositivos vinculados</string>
+    <string name="section_discovered_devices">Dispositivos cercanos</string>
+    <string name="section_saved_chats">Conversaciones guardadas</string>
+    <string name="empty_devices_hint">Pulsa \"Buscar dispositivos\" para descubrir celulares Android cercanos con Bluetooth activado.</string>
+    <string name="empty_chats_hint">Tus conversaciones se guardan únicamente en este teléfono, sin internet ni servidores.</string>
+    <string name="message_input_hint">Escribe un mensaje…</string>
+    <string name="send_message_cd">Enviar mensaje</string>
+    <string name="back_cd">Volver</string>
+    <string name="delete_chat_cd">Eliminar conversación</string>
+    <string name="remote_control_title">Control Remoto Bluetooth</string>
+    <string name="remote_control_subtitle">Pantalla, control in-app, archivos SAF, cámara y estado sin internet</string>
+    <string name="bluetooth_bridge_title">Bluetooth Puente</string>
+    <string name="bluetooth_bridge_subtitle">Red multisalto cifrada extremo a extremo sin internet ni routers</string>
+</resources>

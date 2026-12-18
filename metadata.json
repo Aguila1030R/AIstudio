@@ -1,0 +1,6 @@
+{
+  "name": "BlueChat",
+  "description": "Offline peer-to-peer text messaging over real Bluetooth Classic RFCOMM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
