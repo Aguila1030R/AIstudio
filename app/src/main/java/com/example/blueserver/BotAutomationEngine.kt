@@ -125,37 +125,42 @@ class BotAutomationEngine(
     }
 
     val result =
-      if (bot.scriptFile.endsWith(".js", ignoreCase = true)) {
-        val seed =
-          "var trigger = { sender: ${org.json.JSONObject.quote(triggerSender)}, text: ${org.json.JSONObject.quote(triggerText)}, path: ${org.json.JSONObject.quote(triggerPath)} };"
-        jsRunner.evaluateScript(
-          code = "$seed\n$code",
-          projectDir = projectDir,
-          sandboxManager = sandboxManager,
-          sqliteManager = sqliteManager,
-          localNodeId = localNodeId,
-          onSendBlueChat = { peer, msg -> onSendBlueChatReply(peer.ifBlank { replyPeerAddress }, msg) },
-        )
-      } else {
-        val bridge =
-          DefaultPythonHostBridge(
-            localNodeId = localNodeId,
+      when {
+        bot.scriptFile.endsWith(".sh", ignoreCase = true) ->
+          AndroidShellRunner.runCommand("sh ${bot.scriptFile}", projectDir)
+        bot.scriptFile.endsWith(".js", ignoreCase = true) -> {
+          val seed =
+            "var trigger = { sender: ${org.json.JSONObject.quote(triggerSender)}, text: ${org.json.JSONObject.quote(triggerText)}, path: ${org.json.JSONObject.quote(triggerPath)} };"
+          jsRunner.evaluateScript(
+            code = "$seed\n$code",
             projectDir = projectDir,
             sandboxManager = sandboxManager,
             sqliteManager = sqliteManager,
-            onReply = replyAction,
-            onSendToPeer = onSendBlueChatReply,
+            localNodeId = localNodeId,
+            onSendBlueChat = { peer, msg -> onSendBlueChatReply(peer.ifBlank { replyPeerAddress }, msg) },
           )
-        pythonInterpreter.execute(
-          source = code,
-          bridge = bridge,
-          globalsSeed =
-            mapOf(
-              "trigger_sender" to triggerSender,
-              "trigger_text" to triggerText,
-              "trigger_path" to triggerPath,
-            ),
-        )
+        }
+        else -> {
+          val bridge =
+            DefaultPythonHostBridge(
+              localNodeId = localNodeId,
+              projectDir = projectDir,
+              sandboxManager = sandboxManager,
+              sqliteManager = sqliteManager,
+              onReply = replyAction,
+              onSendToPeer = onSendBlueChatReply,
+            )
+          pythonInterpreter.execute(
+            source = code,
+            bridge = bridge,
+            globalsSeed =
+              mapOf(
+                "trigger_sender" to triggerSender,
+                "trigger_text" to triggerText,
+                "trigger_path" to triggerPath,
+              ),
+          )
+        }
       }
 
     val summary =

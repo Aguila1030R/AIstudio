@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidCoverageNode(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.meshNodeId is string && data.meshNodeId.size() >= 1 && data.meshNodeId.size() <= 64 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+        data.visibility == 'PUBLIC' &&
+        (data.latitude is int || data.latitude is float) &&
+        data.latitude >= -90 && data.latitude <= 90 &&
+        (data.longitude is int || data.longitude is float) &&
+        data.longitude >= -180 && data.longitude <= 180 &&
+        data.localRadiusMeters is int && data.localRadiusMeters >= 10 && data.localRadiusMeters <= 500000 &&
+        data.bridgeNodesCount is int && data.bridgeNodesCount >= 0 && data.bridgeNodesCount <= 500 &&
+        data.maxHopCount is int && data.maxHopCount >= 0 && data.maxHopCount <= 100 &&
+        (data.coverageAreaKm2 is int || data.coverageAreaKm2 is float) &&
+        data.coverageAreaKm2 >= 0 && data.coverageAreaKm2 <= 800000 &&
+        data.longRangePhy is bool &&
+        data.connectedNodeIds is list && data.connectedNodeIds.size() <= 20 &&
+        (data.connectedNodeIds.size() == 0 || (data.connectedNodeIds[0] is string && data.connectedNodeIds[0].size() <= 64)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /coverage_nodes/{nodeId} {
+      // Worldwide read of non-PII public coverage entries
+      allow get: if isValidId(nodeId) && resource.data.visibility == 'PUBLIC';
+      allow list: if resource.data.visibility == 'PUBLIC';
+
+      // Create strictly bound to authenticated owner matching document ID
+      allow create: if isSignedIn() &&
+        isValidId(nodeId) &&
+        request.auth.uid == nodeId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll([
+          'ownerUid', 'meshNodeId', 'displayName', 'visibility',
+          'latitude', 'longitude', 'localRadiusMeters', 'bridgeNodesCount',
+          'maxHopCount', 'coverageAreaKm2', 'longRangePhy', 'connectedNodeIds',
+          'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerUid', 'meshNodeId', 'displayName', 'visibility',
+          'latitude', 'longitude', 'localRadiusMeters', 'bridgeNodesCount',
+          'maxHopCount', 'coverageAreaKm2', 'longRangePhy', 'connectedNodeIds',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidCoverageNode(incoming());
+
+      // Update: owner-only, immutable ownerUid & createdAt, strict allowlisted fields
+      allow update: if isSignedIn() &&
+        isValidCoverageNode(incoming()) &&
+        isValidId(nodeId) &&
+        request.auth.uid == nodeId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'meshNodeId', 'displayName', 'visibility',
+          'latitude', 'longitude', 'localRadiusMeters', 'bridgeNodesCount',
+          'maxHopCount', 'coverageAreaKm2', 'longRangePhy', 'connectedNodeIds',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() &&
+        isValidId(nodeId) &&
+        request.auth.uid == nodeId &&
+        existing().ownerUid == request.auth.uid;
+    }
+  }
+}

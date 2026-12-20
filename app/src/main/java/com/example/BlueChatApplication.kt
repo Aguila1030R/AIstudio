@@ -65,6 +65,7 @@ class BlueChatApplication : Application() {
       context = applicationContext,
       getLocalName = { chatRepository.userName.value },
       broadcastPacket = { frame -> bluetoothManager.broadcastCommsPacket(frame) },
+      localNodeId = nodeIdentityManager.nodeId,
     )
   }
 
@@ -94,6 +95,17 @@ class BlueChatApplication : Application() {
       },
       isInternetShareEnabled = { chatRepository.coverageShareEnabled.value },
       getEndpointUrl = { chatRepository.coverageEndpointUrl.value },
+      getConnectedBridgeNodeIds = {
+        val state = bluetoothBridgeCoordinator.uiState.value
+        val directIds = state.nodes.filter { it.isDirectNeighbor }.map { it.nodeId }
+        directIds.distinct().take(20)
+      },
+      getSignalTelemetry = {
+        val peerRssi = bluetoothManager.activePeerSessions.value.mapNotNull { it.rssi }
+        val radarRssi = bluetoothManager.bleRadarNodes.value.map { it.rssi }
+        val wifiLinked = nearbyShareManager.uiState.value.isConnected
+        (peerRssi + radarRssi) to wifiLinked
+      },
     )
   }
 
@@ -111,6 +123,7 @@ class BlueChatApplication : Application() {
         onCallPacket = { addr, name, pkt -> callManager.handleIncomingPacket(addr, name, pkt) },
         onCoverageBeacon = { beacon -> locationCoverageTracker.ingestRemoteBeacon(beacon) },
         onPeersChanged = {
+          callManager.onActivePeersChanged(mgr.activePeerSessions.value)
           locationCoverageTracker.refreshCapabilitiesAndMetrics()
           val beacon = locationCoverageTracker.buildLocalCoverageBeacon()
           mgr.broadcastCommsPacket(beacon)

@@ -15,15 +15,27 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.math.PI
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+enum class CoverageSource {
+  LOCAL,
+  BLUETOOTH_MESH,
+  GLOBAL,
+}
 
 data class CoverageRankingEntry(
   val nodeId: String,
@@ -38,6 +50,8 @@ data class CoverageRankingEntry(
   val supportsLongRangePhy: Boolean,
   val isLocal: Boolean,
   val lastUpdatedMs: Long,
+  val source: CoverageSource = if (isLocal) CoverageSource.LOCAL else CoverageSource.BLUETOOTH_MESH,
+  val connectedNodeIds: List<String> = emptyList(),
 )
 
 data class LocationCoverageUiState(
@@ -52,13 +66,19 @@ data class LocationCoverageUiState(
   val rankingEntries: List<CoverageRankingEntry> = emptyList(),
   val lastSyncStatus: String = "Sincronización por internet desactivada",
   val lastSyncTimestampMs: Long = 0L,
+  val isCloudSignedIn: Boolean = false,
+  val cloudUserDisplayName: String = "",
+  val isSyncingCloud: Boolean = false,
+  val globalNodeCount: Int = 0,
+  val syncIntervalMinutes: Int = 5,
 )
 
 /**
  * Tracks real foreground GPS/network location (never background location),
  * calculates local + bridge coverage area, keeps a persistent ranking of
- * local + peer-reported nodes, and optionally pushes snapshots over HTTPS
- * when internet coverage sharing is enabled and an endpoint URL is configured.
+ * local + peer-reported + worldwide nodes, and periodically publishes/fetches
+ * snapshots via Firebase Firestore when internet is available and opted in.
+ * Offline or signed-out states never interrupt any other app feature.
  */
 class LocationCoverageTracker(
   private val context: Context,
@@ -67,10 +87,13 @@ class LocationCoverageTracker(
   private val getBridgeStats: () -> Pair<Int, Int>, // (bridgeNodesCount, maxHopCount)
   private val isInternetShareEnabled: () -> Boolean,
   private val getEndpointUrl: () -> String,
+  private val getConnectedBridgeNodeIds: () -> List<String> = { emptyList() },
+  private val getSignalTelemetry: () -> Pair<List<Int>, Boolean> = { emptyList<Int>() to false },
 ) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
   private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+  private val globalRepo = GlobalCoverageRepository(context)
 
   private val _uiState =
     MutableStateFlow(
@@ -78,20 +101,83 @@ class LocationCoverageTracker(
         hasLocationPermission = BluetoothPermissions.hasLocationPermission(context),
         rangeProfile = RangeCapabilitiesInspector.inspect(context),
         rankingEntries = loadSavedRanking(),
+        isCloudSignedIn = globalRepo.isSignedIn(),
+        cloudUserDisplayName = runCatching { Firebase.auth.currentUser?.displayName.orEmpty() }.getOrDefault(""),
       )
     )
   val uiState: StateFlow<LocationCoverageUiState> = _uiState.asStateFlow()
 
   private var locationListener: LocationListener? = null
+  private var periodicSyncJob: Job? = null
+  @Volatile private var lastAutoCloudSyncAtMs: Long = 0L
 
-  fun refreshCapabilitiesAndMetrics(bridgeNodesCount: Int? = null, maxHopCount: Int? = null) {
+  init {
+    startPeriodicGlobalSync()
+  }
+
+  fun refreshCloudAuthState() {
+    val user = runCatching { Firebase.auth.currentUser }.getOrNull()
+    _uiState.value =
+      _uiState.value.copy(
+        isCloudSignedIn = user != null,
+        cloudUserDisplayName = user?.displayName.orEmpty(),
+      )
+  }
+
+  fun startPeriodicGlobalSync() {
+    periodicSyncJob?.cancel()
+    periodicSyncJob =
+      scope.launch {
+        // Initial non-blocking check shortly after startup
+        delay(2_500L)
+        while (isActive) {
+          syncGlobalCoverageInternal(manual = false)
+          delay(SYNC_INTERVAL_MS)
+        }
+      }
+  }
+
+  fun syncGlobalNow() {
+    scope.launch {
+      syncGlobalCoverageInternal(manual = true)
+    }
+  }
+
+  fun removePublishedPinFromWorldMap() {
+    scope.launch {
+      if (!globalRepo.isSignedIn()) return@launch
+      val result = globalRepo.deleteOwnCoverageNode()
+      _uiState.value =
+        _uiState.value.copy(
+          lastSyncStatus =
+            if (result.isSuccess) "Tu ubicación fue eliminada del mapa mundial"
+            else "No se pudo eliminar (revisa conexión a internet)",
+        )
+    }
+  }
+
+  fun refreshCapabilitiesAndMetrics(
+    bridgeNodesCount: Int? = null,
+    maxHopCount: Int? = null,
+    forceSync: Boolean = false,
+  ) {
     val (bridges, hops) = getBridgeStats()
     val effectiveBridges = bridgeNodesCount ?: bridges
     val effectiveHops = maxHopCount ?: hops
-    val profile = RangeCapabilitiesInspector.inspect(context, effectiveBridges, effectiveHops)
+    val (observedRssi, wifiDirectConnected) =
+      runCatching { getSignalTelemetry() }.getOrDefault(emptyList<Int>() to false)
+    val profile =
+      RangeCapabilitiesInspector.inspect(
+        context = context,
+        activeBridgeNodes = effectiveBridges,
+        maxHopsReached = effectiveHops,
+        observedRssiDbm = observedRssi,
+        isWifiDirectConnected = wifiDirectConnected,
+      )
     val totalRadiusM = profile.singleHopRadiusMeters * maxOf(1, effectiveBridges + 1, effectiveHops + 1)
     val areaKm2 = PI * (totalRadiusM / 1000.0) * (totalRadiusM / 1000.0)
     val current = _uiState.value
+    val linkedIds = runCatching { getConnectedBridgeNodeIds() }.getOrDefault(emptyList()).distinct().take(20)
 
     val localEntry =
       CoverageRankingEntry(
@@ -107,13 +193,18 @@ class LocationCoverageTracker(
         supportsLongRangePhy = profile.supportsBleCodedPhy,
         isLocal = true,
         lastUpdatedMs = System.currentTimeMillis(),
+        source = CoverageSource.LOCAL,
+        connectedNodeIds = linkedIds,
       )
 
     val merged = upsertAndSortRanking(localEntry)
     val syncStatus =
       when {
+        !isInternetShareEnabled() && current.globalNodeCount > 0 ->
+          "Solo lectura mundial (${current.globalNodeCount} nodos) • envío desactivado"
         !isInternetShareEnabled() -> "Solo local (envío por internet desactivado)"
-        getEndpointUrl().isBlank() -> "Automático activo (compartiendo por Bluetooth; sin servidor externo)"
+        !globalRepo.isSignedIn() && getEndpointUrl().isBlank() ->
+          "Conecta Google en el mapa para publicar tu cobertura mundial"
         else -> current.lastSyncStatus
       }
 
@@ -123,10 +214,110 @@ class LocationCoverageTracker(
         rangeProfile = profile,
         rankingEntries = merged,
         lastSyncStatus = syncStatus,
+        isCloudSignedIn = globalRepo.isSignedIn(),
+        globalNodeCount = merged.count { it.source == CoverageSource.GLOBAL && !it.isLocal },
       )
 
     if (isInternetShareEnabled()) {
-      scope.launch { maybeUploadCoverageSnapshot(localEntry) }
+      val now = System.currentTimeMillis()
+      if (forceSync || now - lastAutoCloudSyncAtMs >= MIN_AUTO_CLOUD_SYNC_MS) {
+        lastAutoCloudSyncAtMs = now
+        scope.launch {
+          if (getEndpointUrl().trim().isNotBlank()) {
+            maybeUploadCoverageSnapshot(localEntry)
+          }
+          syncGlobalCoverageInternal(manual = forceSync, publishLocal = true)
+        }
+      }
+    }
+  }
+
+  private suspend fun syncGlobalCoverageInternal(manual: Boolean, publishLocal: Boolean = true) {
+    refreshCloudAuthState()
+    if (!isInternetAvailable()) {
+      if (manual) {
+        _uiState.value =
+          _uiState.value.copy(
+            isSyncingCloud = false,
+            lastSyncStatus = "Sin internet • usando datos locales y en caché",
+          )
+      }
+      return
+    }
+
+    _uiState.value = _uiState.value.copy(isSyncingCloud = true)
+    try {
+      // 1) Optional periodic publish (only if user opted in, signed in with Google, and has GPS fix)
+      if (publishLocal && isInternetShareEnabled()) {
+        val localEntry = _uiState.value.rankingEntries.firstOrNull { it.isLocal }
+        if (localEntry != null) {
+          if (globalRepo.isSignedIn() && localEntry.hasLocation) {
+            val pubResult = globalRepo.publishCoverageNode(localEntry)
+            if (pubResult.isSuccess) {
+              _uiState.value =
+                _uiState.value.copy(
+                  lastSyncTimestampMs = System.currentTimeMillis(),
+                  lastSyncStatus = "Cobertura publicada en el mapa mundial",
+                )
+            } else {
+              val err = pubResult.exceptionOrNull()?.message?.take(60) ?: "error"
+              _uiState.value =
+                _uiState.value.copy(lastSyncStatus = "No se pudo publicar: $err")
+            }
+          } else if (globalRepo.isSignedIn() && !localEntry.hasLocation) {
+            _uiState.value =
+              _uiState.value.copy(lastSyncStatus = "Activa el GPS para publicar tu pin mundial")
+          }
+          // Also keep optional custom HTTPS endpoint if user manually set one
+          if (getEndpointUrl().trim().startsWith("https://")) {
+            maybeUploadCoverageSnapshot(localEntry)
+          }
+        }
+      }
+
+      // 2) Pull worldwide public coverage nodes so everyone sees the global map & ranking
+      val fetchResult = globalRepo.fetchPublicCoverageNodes(localNodeId)
+      if (fetchResult.isSuccess) {
+        val remoteEntries = fetchResult.getOrDefault(emptyList()).filterNot { it.isLocal }
+        var merged = _uiState.value.rankingEntries
+        remoteEntries.forEach { entry ->
+          merged = mergeEntryWithoutSaving(merged, entry)
+        }
+        val sorted = sortAndTrimRanking(merged)
+        saveRanking(sorted)
+        val count = sorted.count { it.source == CoverageSource.GLOBAL && !it.isLocal }
+        val statusMsg =
+          when {
+            !isInternetShareEnabled() ->
+              "Mapa mundial actualizado ($count nodos) • publicación desactivada"
+            !globalRepo.isSignedIn() ->
+              "Mapa mundial actualizado ($count nodos) • conecta Google para publicar"
+            else -> "Publicado y sincronizado • $count nodo(s) mundial(es)"
+          }
+        _uiState.value =
+          _uiState.value.copy(
+            rankingEntries = sorted,
+            globalNodeCount = count,
+            lastSyncTimestampMs = System.currentTimeMillis(),
+            lastSyncStatus = statusMsg,
+          )
+      } else if (manual) {
+        _uiState.value =
+          _uiState.value.copy(
+            lastSyncStatus = "No se pudo actualizar el mapa mundial ahora",
+          )
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      if (manual) {
+        _uiState.value =
+          _uiState.value.copy(
+            lastSyncStatus = "Sin conexión al mapa mundial • modo offline activo",
+          )
+      }
+    } finally {
+      _uiState.value = _uiState.value.copy(isSyncingCloud = false)
     }
   }
 
@@ -204,7 +395,16 @@ class LocationCoverageTracker(
 
   fun buildLocalCoverageBeacon(): BlueChatPacket.CoverageBeacon {
     val (bridges, hops) = getBridgeStats()
-    val profile = RangeCapabilitiesInspector.inspect(context, bridges, hops)
+    val (observedRssi, wifiDirectConnected) =
+      runCatching { getSignalTelemetry() }.getOrDefault(emptyList<Int>() to false)
+    val profile =
+      RangeCapabilitiesInspector.inspect(
+        context = context,
+        activeBridgeNodes = bridges,
+        maxHopsReached = hops,
+        observedRssiDbm = observedRssi,
+        isWifiDirectConnected = wifiDirectConnected,
+      )
     val totalRadiusM = profile.singleHopRadiusMeters * maxOf(1, bridges + 1, hops + 1)
     val areaKm2 = PI * (totalRadiusM / 1000.0) * (totalRadiusM / 1000.0)
     val cur = _uiState.value
@@ -267,14 +467,7 @@ class LocationCoverageTracker(
 
   private fun maybeUploadCoverageSnapshot(entry: CoverageRankingEntry) {
     val endpoint = getEndpointUrl().trim()
-    if (!isInternetShareEnabled()) return
-    if (endpoint.isBlank()) {
-      _uiState.value =
-        _uiState.value.copy(
-          lastSyncStatus = "Sin URL de servidor • ranking activo por Bluetooth Mesh",
-        )
-      return
-    }
+    if (!isInternetShareEnabled() || endpoint.isBlank()) return
     if (!isInternetAvailable()) {
       _uiState.value =
         _uiState.value.copy(lastSyncStatus = "Sin internet ahora • pendiente de subida automática")
@@ -330,17 +523,30 @@ class LocationCoverageTracker(
   }
 
   private fun upsertAndSortRanking(entry: CoverageRankingEntry): List<CoverageRankingEntry> {
-    val current = _uiState.value.rankingEntries.filterNot { it.nodeId == entry.nodeId }.toMutableList()
-    current.add(entry)
-    val sorted =
-      current.sortedWith(
-        compareByDescending<CoverageRankingEntry> { it.coverageAreaKm2 }
-          .thenByDescending { it.bridgeNodesCount }
-          .thenByDescending { it.lastUpdatedMs }
-      ).take(50)
+    val merged = mergeEntryWithoutSaving(_uiState.value.rankingEntries, entry)
+    val sorted = sortAndTrimRanking(merged)
     saveRanking(sorted)
     return sorted
   }
+
+  private fun mergeEntryWithoutSaving(
+    current: List<CoverageRankingEntry>,
+    entry: CoverageRankingEntry,
+  ): List<CoverageRankingEntry> {
+    val existing = current.firstOrNull { it.nodeId == entry.nodeId }
+    // Keep newer timestamp or prefer live BLUETOOTH_MESH over older GLOBAL cache
+    val winner =
+      if (existing == null || entry.isLocal || entry.lastUpdatedMs >= existing.lastUpdatedMs) entry
+      else existing
+    return current.filterNot { it.nodeId == entry.nodeId } + winner
+  }
+
+  private fun sortAndTrimRanking(entries: List<CoverageRankingEntry>): List<CoverageRankingEntry> =
+    entries.sortedWith(
+      compareByDescending<CoverageRankingEntry> { it.coverageAreaKm2 }
+        .thenByDescending { it.bridgeNodesCount }
+        .thenByDescending { it.lastUpdatedMs }
+    ).take(200)
 
   private fun saveRanking(entries: List<CoverageRankingEntry>) {
     val arr = JSONArray()
@@ -359,6 +565,8 @@ class LocationCoverageTracker(
           put("lrPhy", e.supportsLongRangePhy)
           put("isLocal", e.isLocal)
           put("ts", e.lastUpdatedMs)
+          put("source", e.source.name)
+          put("links", JSONArray(e.connectedNodeIds))
         }
       )
     }
@@ -372,6 +580,21 @@ class LocationCoverageTracker(
       buildList(arr.length()) {
         for (i in 0 until arr.length()) {
           val obj = arr.optJSONObject(i) ?: continue
+          val isLocalEntry =
+            obj.optBoolean("isLocal", false) || obj.optString("nodeId") == localNodeId
+          val sourceRaw = obj.optString("source")
+          val parsedSource =
+            enumValues<CoverageSource>().firstOrNull { it.name == sourceRaw }
+              ?: if (isLocalEntry) CoverageSource.LOCAL else CoverageSource.BLUETOOTH_MESH
+          val linksArr = obj.optJSONArray("links")
+          val links =
+            if (linksArr != null) {
+              buildList(linksArr.length()) {
+                for (j in 0 until linksArr.length()) {
+                  linksArr.optString(j).takeIf { it.isNotBlank() }?.let(::add)
+                }
+              }
+            } else emptyList()
           add(
             CoverageRankingEntry(
               nodeId = obj.optString("nodeId"),
@@ -384,8 +607,10 @@ class LocationCoverageTracker(
               maxHopCount = obj.optInt("hops", 0),
               coverageAreaKm2 = obj.optDouble("km2", 0.0),
               supportsLongRangePhy = obj.optBoolean("lrPhy", false),
-              isLocal = obj.optBoolean("isLocal", false) || obj.optString("nodeId") == localNodeId,
+              isLocal = isLocalEntry,
               lastUpdatedMs = obj.optLong("ts", 0L),
+              source = parsedSource,
+              connectedNodeIds = links,
             )
           )
         }
@@ -396,5 +621,7 @@ class LocationCoverageTracker(
   companion object {
     private const val PREFS_NAME = "bluechat_coverage_prefs"
     private const val KEY_RANKING_JSON = "coverage_ranking_json"
+    private const val SYNC_INTERVAL_MS = 5 * 60_000L // Periodic every 5 minutes
+    private const val MIN_AUTO_CLOUD_SYNC_MS = 30_000L
   }
 }

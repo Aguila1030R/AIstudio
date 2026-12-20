@@ -39,9 +39,9 @@ object RemoteProjectionBridge {
         }
         .getOrDefault(false)
     return if (hasHardwareAvc) {
-      "MediaProjection + Adaptive JPEG (H.264 HW listo)"
+      "MediaProjection + JPEG adaptativo (no H.264)"
     } else {
-      "MediaProjection + Adaptive JPEG"
+      "MediaProjection + JPEG adaptativo"
     }
   }
 }

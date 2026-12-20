@@ -333,7 +333,7 @@ class BlueServerCoordinator(
     dao.updateServerStatus(srv.serverId, VirtualServerStatus.STOPPED.name, null, srv.startedAt)
     refreshLocalClusterPorts()
     broadcastLocalHeartbeat()
-    return "Servidor '${srv.name}' (: ${srv.virtualPort}) detenido"
+    return "Servidor '${srv.name}' (:${srv.virtualPort}) detenido"
   }
 
   suspend fun runProjectFile(
@@ -366,6 +366,8 @@ class BlueServerCoordinator(
         }
         fileName.endsWith(".js", ignoreCase = true) ->
           jsRunner.evaluateScript(content, dir, sandboxManager, sqliteManager, localNodeId)
+        fileName.endsWith(".sh", ignoreCase = true) ->
+          AndroidShellRunner.runCommand(content, dir)
         fileName.endsWith(".sql", ignoreCase = true) -> {
           val t0 = System.currentTimeMillis()
           val sqlRes = sqliteManager.executeSql(dir, content)
@@ -584,6 +586,7 @@ class BlueServerCoordinator(
               DefaultPythonHostBridge(localNodeId, dir, sandboxManager, sqliteManager),
             )
           "JS" -> jsRunner.evaluateScript(codeOrSql, dir, sandboxManager, sqliteManager, localNodeId)
+          "SH", "SHELL" -> AndroidShellRunner.runCommand(codeOrSql, dir)
           else -> {
             val sqlRes = sqliteManager.executeSql(dir, codeOrSql)
             ScriptExecutionResult(sqlRes.success, sqlRes.toPrettyText(), sqlRes.error.orEmpty())
@@ -772,6 +775,7 @@ class BlueServerCoordinator(
                     sqliteManager,
                     localNodeId,
                   )
+                "SH", "SHELL" -> AndroidShellRunner.runCommand(packet.codeOrSql, dir)
                 else -> {
                   val sqlRes = sqliteManager.executeSql(dir, packet.codeOrSql)
                   ScriptExecutionResult(sqlRes.success, sqlRes.toPrettyText(), sqlRes.error.orEmpty())

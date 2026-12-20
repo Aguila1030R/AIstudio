@@ -13,17 +13,28 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
+import com.example.bluetooth.ActivePeerUi
 import com.example.bluetooth.BlueChatPacket
 import com.example.bluetooth.BlueChatProtocol
 import com.example.bluetooth.BluetoothAvailability
 import com.example.bluetooth.BluetoothDeviceUi
 import com.example.bluetooth.ConnectionState
+import com.example.bridge.BluetoothBridgeCoordinator
+import com.example.bridge.BridgeMode
+import com.example.comms.CallManager
+import com.example.comms.CallPhase
 import com.example.comms.CallUiState
 import com.example.comms.CoverageRankingEntry
 import com.example.comms.HardwareRangeProfile
+import com.example.comms.LocationCoverageTracker
 import com.example.comms.LocationCoverageUiState
 import com.example.comms.NearbyShareUiState
+import com.example.comms.RangeCapabilitiesInspector
+import com.example.comms.WalkieTalkieEngine
 import com.example.comms.WalkieTalkieUiState
+import com.example.comms.WebMercator
+import com.example.comms.WorldMapTileCache
 import com.example.ui.designsystem.BlueCollapsibleSection
 import com.example.ui.modules.AppModuleCategory
 import com.example.ui.modules.AppModuleId
@@ -42,6 +53,9 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -342,6 +356,10 @@ class DesignSystemAndHubTest {
           pcmBase64 = "AAECAw==",
           isEndBeep = false,
           timestamp = 1700000001000L,
+          frameId = "wt-frame-123",
+          originNodeId = "node-nadia",
+          hopCount = 2,
+          ttl = 3,
         ),
         BlueChatPacket.CallInvite(
           callId = "call-1",
@@ -406,5 +424,203 @@ class DesignSystemAndHubTest {
     composeTestRule.onNodeWithText("Contraído").assertIsDisplayed()
     composeTestRule.onNodeWithTag("test_collapsible_header").performClick()
     composeTestRule.onNodeWithText("Contenido desplegado").assertIsDisplayed()
+  }
+
+  @Test
+  fun walkieTalkieEngine_deduplicatesRelayedFramesAndIgnoresOwnEcho() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val engine =
+      WalkieTalkieEngine(
+        context = context,
+        getLocalName = { "Local" },
+        broadcastPacket = { true },
+        localNodeId = "node-local",
+      )
+    try {
+      engine.setChannel(2)
+      // 1) Own origin echo must be ignored
+      engine.handleIncomingFrame(
+        BlueChatPacket.WalkieTalkieFrame(
+          channel = 2,
+          senderName = "Local",
+          pcmBase64 = "AAECAw==",
+          frameId = "echo-1",
+          originNodeId = "node-local",
+          hopCount = 1,
+        )
+      )
+      assertEquals(0, engine.uiState.value.relayedFramesReceived)
+
+      // 2) Relayed frame from peer on channel 2 should increment relayed counter and update hop count
+      engine.handleIncomingFrame(
+        BlueChatPacket.WalkieTalkieFrame(
+          channel = 2,
+          senderName = "Ana",
+          pcmBase64 = "AAECAw==",
+          frameId = "relay-1",
+          originNodeId = "node-ana",
+          hopCount = 2,
+        )
+      )
+      assertEquals(1, engine.uiState.value.relayedFramesReceived)
+      assertEquals(2, engine.uiState.value.lastHopCount)
+
+      // 3) Duplicate frameId must not replay or increment counter again
+      engine.handleIncomingFrame(
+        BlueChatPacket.WalkieTalkieFrame(
+          channel = 2,
+          senderName = "Ana",
+          pcmBase64 = "AAECAw==",
+          frameId = "relay-1",
+          originNodeId = "node-ana",
+          hopCount = 2,
+        )
+      )
+      assertEquals(1, engine.uiState.value.relayedFramesReceived)
+    } finally {
+      engine.release()
+    }
+  }
+
+  @Test
+  fun rangeCapabilitiesInspector_usesRealRssiTelemetryWhenObserved() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val baseline = RangeCapabilitiesInspector.inspect(context)
+    assertFalse(baseline.isMeasuredSignal)
+    assertNull(baseline.measuredRssiDbm)
+
+    val measured =
+      RangeCapabilitiesInspector.inspect(
+        context = context,
+        activeBridgeNodes = 2,
+        maxHopsReached = 2,
+        observedRssiDbm = listOf(-86, -64),
+        isWifiDirectConnected = true,
+      )
+    assertTrue(measured.isMeasuredSignal)
+    assertEquals(-64, measured.measuredRssiDbm)
+    assertTrue(measured.wifiDirectLinked)
+    assertNotNull(measured.nearestPeerDistanceMeters)
+    assertTrue(measured.maxEstimatedChainKm > 0.0)
+  }
+
+  @Test
+  fun bridgeCoordinator_respectsRelayModesForWalkieAndMesh() {
+    val coord =
+      BluetoothBridgeCoordinator(
+        context = null,
+        localNodeId = "local-node",
+        localPublicKeyBase64 = "",
+        getLocalDisplayName = { "Local" },
+        signBytes = { "" },
+        deriveSharedSecret = { ByteArray(32) },
+      )
+    try {
+      coord.setBridgeMode(BridgeMode.OFF)
+      assertFalse(coord.canRelayTrafficFrom("peer-a"))
+
+      coord.setBridgeMode(BridgeMode.ON)
+      assertTrue(coord.canRelayTrafficFrom("peer-a"))
+
+      coord.setBridgeMode(BridgeMode.MANUAL)
+      assertFalse(coord.canRelayTrafficFrom("unapproved-peer"))
+    } finally {
+      coord.shutdown()
+    }
+  }
+
+  @Test
+  fun callManager_endsActiveCallWhenPeerDisconnectsUnexpectedly() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val manager =
+      CallManager(
+        context = context,
+        getLocalName = { "Yo" },
+        sendPacketToPeer = { _, _ -> true },
+      )
+    try {
+      val started = manager.startOutgoingCall("AA:BB:CC:DD:EE:99", "Carlos", isVideo = false)
+      assertTrue(started)
+      assertEquals(CallPhase.OUTGOING_RINGING, manager.uiState.value.phase)
+
+      // Keeping the peer connected keeps the call alive
+      manager.onActivePeersChanged(
+        listOf(ActivePeerUi(address = "AA:BB:CC:DD:EE:99", name = "Carlos", nodeId = "c1"))
+      )
+      assertEquals(CallPhase.OUTGOING_RINGING, manager.uiState.value.phase)
+
+      // Dropping the peer must cleanly tear down the call to IDLE
+      manager.onActivePeersChanged(emptyList())
+      assertEquals(CallPhase.IDLE, manager.uiState.value.phase)
+      assertTrue(manager.uiState.value.statusMessage.contains("Carlos"))
+    } finally {
+      manager.release()
+    }
+  }
+
+  @Test
+  fun callsAndWalkieScreen_switchesToCallsModeWhenIncomingCallArrives() {
+    var callState by mutableStateOf(CallUiState(phase = CallPhase.IDLE))
+    composeTestRule.setContent {
+      BlueChatTheme {
+        CallsAndWalkieScreen(
+          walkieState = WalkieTalkieUiState(),
+          callState = callState,
+          activePeers = emptyList(),
+          onSelectWalkieChannel = {},
+          onStartPushToTalk = {},
+          onStopPushToTalk = {},
+          onStartCall = { _, _, _ -> },
+          onAcceptCall = {},
+          onRejectCall = {},
+          onHangupCall = {},
+          onToggleMute = {},
+          onToggleCamera = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("walkie_ptt_button").assertIsDisplayed()
+    callState =
+      CallUiState(
+        phase = CallPhase.INCOMING_RINGING,
+        callId = "call-99",
+        peerAddress = "11:22:33:44:55:66",
+        peerName = "Elena",
+        isVideo = true,
+      )
+    composeTestRule.onNodeWithTag("call_accept_button").assertIsDisplayed()
+  }
+
+  @Test
+  fun webMercatorAndTileCache_handleWideWorldViewAndCleanupSafely() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val ws = WebMercator.worldSize(2.0)
+    assertEquals(-270.0, WebMercator.unwrappedWorldXToLon(-0.25 * ws, 2.0), 0.01)
+    assertEquals(270.0, WebMercator.unwrappedWorldXToLon(1.25 * ws, 2.0), 0.01)
+
+    val tileCache = WorldMapTileCache(context)
+    try {
+      assertNull(tileCache.getTile(z = 2, x = 1, y = 1, allowNetwork = false))
+    } finally {
+      tileCache.release()
+    }
+  }
+
+  @Test
+  fun locationCoverageTracker_doesNotOverwriteStatusWithMissingUrlErrorWhenFirestoreActive() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val tracker =
+      LocationCoverageTracker(
+        context = context,
+        localNodeId = "node-test-1",
+        getLocalName = { "Tester" },
+        getBridgeStats = { 1 to 1 },
+        isInternetShareEnabled = { true },
+        getEndpointUrl = { "" },
+      )
+    tracker.refreshCapabilitiesAndMetrics(forceSync = false)
+    val status = tracker.uiState.value.lastSyncStatus
+    assertFalse(status.contains("Sin URL de servidor"))
   }
 }

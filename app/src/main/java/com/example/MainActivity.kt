@@ -267,6 +267,8 @@ class MainActivity : ComponentActivity() {
           mutableStateOf(BluetoothPermissions.hasCameraPermission(this))
         }
         var pendingHtmlImageCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
+        var pendingAudioAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+        var pendingCameraAction by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
 
         LaunchedEffect(Unit) {
           viewModel.events.collect { message -> snackbarHostState.showSnackbar(message) }
@@ -290,8 +292,10 @@ class MainActivity : ComponentActivity() {
           rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
           ) { granted ->
+            val action = pendingAudioAction
+            pendingAudioAction = null
             if (granted) {
-              viewModel.startVoiceRecording()
+              action?.invoke()
             } else {
               uiScope.launch {
                 snackbarHostState.showSnackbar("Permiso de micrófono necesario para audio.")
@@ -341,7 +345,11 @@ class MainActivity : ComponentActivity() {
             contract = ActivityResultContracts.RequestPermission()
           ) { granted ->
             hasCameraPermission = granted
-            if (!granted) {
+            val action = pendingCameraAction
+            pendingCameraAction = null
+            if (action != null) {
+              action.invoke(granted)
+            } else if (!granted) {
               uiScope.launch {
                 snackbarHostState.showSnackbar(
                   "Sin permiso de cámara. Puedes elegir una imagen QR desde galería."
@@ -604,9 +612,44 @@ class MainActivity : ComponentActivity() {
           if (BluetoothPermissions.hasRecordAudioPermission(this)) {
             viewModel.startVoiceRecording()
           } else {
+            pendingAudioAction = { viewModel.startVoiceRecording() }
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
           }
           Unit
+        }
+
+        fun startCallWithPermissions(addr: String, name: String, isVideo: Boolean) {
+          if (!BluetoothPermissions.hasRecordAudioPermission(this)) {
+            pendingAudioAction = { startCallWithPermissions(addr, name, isVideo) }
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+          } else if (isVideo && !BluetoothPermissions.hasCameraPermission(this)) {
+            pendingCameraAction = { granted ->
+              if (granted) {
+                viewModel.startCall(addr, name, true)
+              } else {
+                uiScope.launch {
+                  snackbarHostState.showSnackbar("Permiso de cámara necesario para videollamada.")
+                }
+              }
+            }
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+          } else {
+            viewModel.startCall(addr, name, isVideo)
+          }
+        }
+
+        fun acceptCallWithPermissions(isVideoCall: Boolean) {
+          if (!BluetoothPermissions.hasRecordAudioPermission(this)) {
+            pendingAudioAction = { acceptCallWithPermissions(isVideoCall) }
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+          } else if (isVideoCall && !BluetoothPermissions.hasCameraPermission(this)) {
+            pendingCameraAction = { _ ->
+              viewModel.acceptCall()
+            }
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+          } else {
+            viewModel.acceptCall()
+          }
         }
 
         val openQrScannerAction = {
@@ -996,6 +1039,8 @@ class MainActivity : ComponentActivity() {
                             viewModel.refreshCoverageAndBroadcast()
                           },
                           onOpenBridge = viewModel::openBridge,
+                          onCloudAuthChanged = viewModel::refreshCloudAuthState,
+                          onRemovePublishedPin = viewModel::removeCoveragePinFromWorldMap,
                           modifier = Modifier.padding(innerPadding),
                         )
                       }
@@ -1009,30 +1054,43 @@ class MainActivity : ComponentActivity() {
                             if (BluetoothPermissions.hasRecordAudioPermission(this@MainActivity)) {
                               viewModel.startWalkieTalkie()
                             } else {
+                              pendingAudioAction = {
+                                uiScope.launch {
+                                  snackbarHostState.showSnackbar(
+                                    "Micrófono listo: mantén presionado para hablar."
+                                  )
+                                }
+                              }
                               recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                           },
                           onStopPushToTalk = viewModel::stopWalkieTalkie,
                           onStartCall = { addr, name, isVideo ->
-                            if (!BluetoothPermissions.hasRecordAudioPermission(this@MainActivity)) {
-                              recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else if (isVideo && !BluetoothPermissions.hasCameraPermission(this@MainActivity)) {
-                              cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                            } else {
-                              viewModel.startCall(addr, name, isVideo)
-                            }
+                            startCallWithPermissions(addr, name, isVideo)
                           },
                           onAcceptCall = {
-                            if (!BluetoothPermissions.hasRecordAudioPermission(this@MainActivity)) {
-                              recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else {
-                              viewModel.acceptCall()
-                            }
+                            acceptCallWithPermissions(callState.isVideo)
                           },
                           onRejectCall = viewModel::rejectCall,
                           onHangupCall = viewModel::hangupCall,
                           onToggleMute = viewModel::toggleCallMute,
-                          onToggleCamera = viewModel::toggleCallCamera,
+                          onToggleCamera = {
+                            if (!callState.isCameraEnabled && !BluetoothPermissions.hasCameraPermission(this@MainActivity)) {
+                              pendingCameraAction = { granted ->
+                                if (granted) {
+                                  viewModel.toggleCallCamera()
+                                } else {
+                                  uiScope.launch {
+                                    snackbarHostState.showSnackbar("Permiso de cámara denegado.")
+                                  }
+                                }
+                              }
+                              cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            } else {
+                              viewModel.toggleCallCamera()
+                            }
+                          },
+                          onSwitchCamera = viewModel::switchCallCamera,
                           modifier = Modifier.padding(innerPadding),
                         )
                       }
@@ -1249,6 +1307,7 @@ class MainActivity : ComponentActivity() {
           QrPairingScannerDialog(
             hasCameraPermission = hasCameraPermission,
             onRequestCameraPermission = {
+              pendingCameraAction = null
               cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             },
             onPickQrImageFromGallery = {
@@ -1272,6 +1331,7 @@ class MainActivity : ComponentActivity() {
                   com.example.remotecontrol.RemoteCapability.CAMERA in granted &&
                   !BluetoothPermissions.hasCameraPermission(this@MainActivity)
               ) {
+                pendingCameraAction = null
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
               }
               viewModel.respondToRemoteConsent(accepted, granted)
@@ -1291,7 +1351,7 @@ class MainActivity : ComponentActivity() {
               Button(
                 onClick = {
                   viewModel.selectTab(MainTab.CALLS)
-                  viewModel.acceptCall()
+                  acceptCallWithPermissions(callState.isVideo)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
               ) {

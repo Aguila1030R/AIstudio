@@ -499,11 +499,38 @@ class BlueChatViewModel(
           val t = target.lowercase().trim()
           _showSettings.value = false
           _showModulesHub.value = false
+          _showRemoteControl.value = false
+          _showBridge.value = false
+          _showQuickShare.value = false
           if (_activeChatPeer.value != null) closeChat()
           when {
             t in setOf("inicio", "home", "chats") -> {
               _selectedTab.value = MainTab.HOME
               "Navegado a Inicio (Chats & Bluetooth)."
+            }
+            t in setOf("mapa", "map", "cobertura", "ranking", "gps") -> {
+              _selectedTab.value = MainTab.MAP
+              "Navegado a Mapa y Cobertura."
+            }
+            t in setOf("llamar", "llamadas", "call", "calls", "videollamada", "video", "walkie", "walkietalkie", "ptt", "radio") -> {
+              _selectedTab.value = MainTab.CALLS
+              "Navegado a Llamar y Walkie-Talkie."
+            }
+            t in setOf("todo", "tools", "herramientas", "menu") -> {
+              _selectedTab.value = MainTab.TOOLS
+              "Navegado a Todo (Herramientas)."
+            }
+            t in setOf("puente", "bridge", "bluetooth-puente") -> {
+              _showBridge.value = true
+              "Bluetooth Puente abierto."
+            }
+            t in setOf("quickshare", "quick_share", "airdrop", "wifidirect", "wifi-direct", "compartir") -> {
+              _showQuickShare.value = true
+              "Quick Share / Wi-Fi Direct abierto."
+            }
+            t in setOf("remoto", "remote", "control-remoto") -> {
+              _showRemoteControl.value = true
+              "Control Remoto Bluetooth abierto."
             }
             t in setOf("bluenet", "malla", "mesh", "posts") -> {
               _selectedTab.value = MainTab.BLUENET
@@ -559,7 +586,7 @@ class BlueChatViewModel(
               "Ajustes de BlueChat abiertos."
             }
             else ->
-              "Destino '$target' no reconocido. Usa: inicio, bluenet, web, servidores, terminal, ejecutor, preview, cluster, ia, contactos, perfil, ajustes."
+              "Destino '$target' no reconocido. Usa: inicio, mapa, llamar, walkie, todo, puente, quickshare, remoto, bluenet, web, servidores, terminal, ejecutor, preview, cluster, ia, contactos, perfil, ajustes."
           }
         },
         bluetoothCommand = { action, arg ->
@@ -742,7 +769,16 @@ class BlueChatViewModel(
     _selectedRoomFilter.value = room
   }
 
+  private fun clearModalOverlays() {
+    _showSettings.value = false
+    _showRemoteControl.value = false
+    _showBridge.value = false
+    _showModulesHub.value = false
+    _showQuickShare.value = false
+  }
+
   fun openSettings() {
+    clearModalOverlays()
     _showSettings.value = true
   }
 
@@ -751,6 +787,7 @@ class BlueChatViewModel(
   }
 
   fun openRemoteControl() {
+    clearModalOverlays()
     _showRemoteControl.value = true
   }
 
@@ -759,6 +796,7 @@ class BlueChatViewModel(
   }
 
   fun openBridge() {
+    clearModalOverlays()
     _showBridge.value = true
   }
 
@@ -767,6 +805,7 @@ class BlueChatViewModel(
   }
 
   fun openModulesHub() {
+    clearModalOverlays()
     _showModulesHub.value = true
   }
 
@@ -775,6 +814,7 @@ class BlueChatViewModel(
   }
 
   fun openQuickShare() {
+    clearModalOverlays()
     _showQuickShare.value = true
   }
 
@@ -788,12 +828,12 @@ class BlueChatViewModel(
 
   fun setCoverageShareEnabled(enabled: Boolean) {
     repository.setCoverageShareEnabled(enabled)
-    locationCoverageTracker.refreshCapabilitiesAndMetrics()
+    locationCoverageTracker.refreshCapabilitiesAndMetrics(forceSync = enabled)
   }
 
   fun setCoverageEndpointUrl(url: String) {
     repository.setCoverageEndpointUrl(url)
-    locationCoverageTracker.refreshCapabilitiesAndMetrics()
+    locationCoverageTracker.refreshCapabilitiesAndMetrics(forceSync = url.isNotBlank())
   }
 
   fun startForegroundLocation() {
@@ -802,8 +842,18 @@ class BlueChatViewModel(
 
   fun refreshCoverageAndBroadcast() {
     locationCoverageTracker.refreshCapabilitiesAndMetrics()
+    locationCoverageTracker.syncGlobalNow()
     val beacon = locationCoverageTracker.buildLocalCoverageBeacon()
     bluetoothManager.broadcastCommsPacket(beacon)
+  }
+
+  fun refreshCloudAuthState() {
+    locationCoverageTracker.refreshCloudAuthState()
+    locationCoverageTracker.syncGlobalNow()
+  }
+
+  fun removeCoveragePinFromWorldMap() {
+    locationCoverageTracker.removePublishedPinFromWorldMap()
   }
 
   fun flushAllQueuedMessages() {
@@ -828,6 +878,7 @@ class BlueChatViewModel(
   fun hangupCall() = callManager.hangup()
   fun toggleCallMute() = callManager.toggleMute()
   fun toggleCallCamera() = callManager.toggleCamera()
+  fun switchCallCamera() = callManager.switchCamera()
   fun startWifiDirectDiscovery() = nearbyShareManager.startDiscovery()
   fun connectWifiDirectPeer(addr: String, name: String) = nearbyShareManager.connectPeer(addr, name)
   fun disconnectWifiDirectGroup() = nearbyShareManager.disconnectGroup()
@@ -1227,7 +1278,7 @@ class BlueChatViewModel(
   }
 
   fun openChat(address: String, name: String) {
-    _showSettings.value = false
+    clearModalOverlays()
     _activeChatPeer.value = ActiveChatPeer(address = address, name = name)
     bluetoothManager.setActiveChatAddress(address)
   }

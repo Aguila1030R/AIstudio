@@ -315,7 +315,7 @@ class DeviceAndAppController(context: Context) {
       "status" -> 0 to hooks.getAppStatusSummary()
       "nav", "open", "go" -> {
         val dest = rest.firstOrNull()
-          ?: return 1 to "Uso: app nav <inicio|bluenet|servidor|contactos|perfil|ajustes|servidores|terminal|ejecutor|preview|cluster|ia>"
+          ?: return 1 to "Uso: app nav <inicio|mapa|llamar|walkie|todo|puente|quickshare|remoto|bluenet|servidor|contactos|perfil|ajustes|servidores|terminal|ejecutor|preview|cluster|ia>"
         0 to hooks.navigateToTarget(dest)
       }
       "bt" -> {

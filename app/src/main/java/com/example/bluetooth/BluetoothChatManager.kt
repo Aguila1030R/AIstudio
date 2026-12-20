@@ -140,6 +140,9 @@ class BluetoothChatManager(
   private val activeSessions = ConcurrentHashMap<String, PeerSession>()
   private val activeTransferJobs = ConcurrentHashMap<String, Job>()
   private val deviceRssiMap = ConcurrentHashMap<String, Int>()
+  private val walkieRelayLock = Any()
+  private val walkieRelayOrder = ArrayDeque<String>(401)
+  private val walkieRelaySet = HashSet<String>(401)
 
   @Volatile private var serverCoordinator: BlueServerCoordinator? = null
   @Volatile private var remoteControlCoordinator: RemoteControlCoordinator? = null
@@ -1518,7 +1521,7 @@ class BluetoothChatManager(
             rtt <= 180L -> FileStorageHelper.CHUNK_SIZE_BYTES
             else -> FileStorageHelper.MIN_CHUNK_SIZE_BYTES
           }
-        refreshActivePeerList()
+        refreshActivePeerList(notifyPeersChanged = false)
       }
       is BlueChatPacket.PinToggle -> {
         if (packet.messageId.isNotBlank()) {
@@ -1627,7 +1630,11 @@ class BluetoothChatManager(
         )
       }
       is BlueChatPacket.WalkieTalkieFrame -> {
-        walkieTalkieHandler?.invoke(packet)
+        val origin = packet.originNodeId.ifBlank { session.nodeId }
+        if (origin != identity.nodeId) {
+          walkieTalkieHandler?.invoke(packet)
+          relayWalkieFrameIfAllowed(fromSession = session, originNodeId = origin, packet = packet)
+        }
       }
       is BlueChatPacket.CallInvite,
       is BlueChatPacket.CallAccept,
@@ -2249,6 +2256,9 @@ class BluetoothChatManager(
   }
 
   fun broadcastCommsPacket(packet: BlueChatPacket): Boolean {
+    if (packet is BlueChatPacket.WalkieTalkieFrame) {
+      markWalkieFrameRelayed(packet.frameId)
+    }
     val sessions = activeSessions.values.toList()
     if (sessions.isEmpty()) return false
     sessions.forEach { session ->
@@ -2257,6 +2267,47 @@ class BluetoothChatManager(
       }
     }
     return true
+  }
+
+  private fun relayWalkieFrameIfAllowed(
+    fromSession: PeerSession,
+    originNodeId: String,
+    packet: BlueChatPacket.WalkieTalkieFrame,
+  ) {
+    if (packet.ttl <= 0) return
+    val bridge = bridgeCoordinator ?: return
+    if (!bridge.canRelayTrafficFrom(originNodeId)) return
+    if (!markWalkieFrameRelayed(packet.frameId)) return
+    val targets =
+      activeSessions.values.filter { target ->
+        target.address != fromSession.address &&
+          (originNodeId.isBlank() || target.nodeId != originNodeId)
+      }
+    if (targets.isEmpty()) return
+    val forwarded =
+      packet.copy(
+        originNodeId = originNodeId,
+        hopCount = packet.hopCount + 1,
+        ttl = packet.ttl - 1,
+      )
+    targets.forEach { target ->
+      scope.launch {
+        sendPacketForSession(target, forwarded)
+      }
+    }
+  }
+
+  private fun markWalkieFrameRelayed(frameId: String): Boolean {
+    if (frameId.isBlank()) return true
+    synchronized(walkieRelayLock) {
+      if (!walkieRelaySet.add(frameId)) return false
+      walkieRelayOrder.addLast(frameId)
+      while (walkieRelayOrder.size > 400) {
+        val oldest = walkieRelayOrder.removeFirst()
+        walkieRelaySet.remove(oldest)
+      }
+      return true
+    }
   }
 
   fun sendCommsPacketToPeer(peerAddressOrNodeId: String, packet: BlueChatPacket): Boolean {
@@ -2270,12 +2321,14 @@ class BluetoothChatManager(
     return true
   }
 
-  private fun refreshActivePeerList() {
+  private fun refreshActivePeerList(notifyPeersChanged: Boolean = true) {
     val peers = activeSessions.values.map { it.toUiModel() }.sortedBy { it.name }
     _activePeerSessions.value = peers
     remoteControlCoordinator?.onPeersUpdated(peers)
     bridgeCoordinator?.onPeersUpdated(peers)
-    onPeersChangedCallback?.invoke()
+    if (notifyPeersChanged) {
+      onPeersChangedCallback?.invoke()
+    }
   }
 
   private fun publishAggregateConnectionState(

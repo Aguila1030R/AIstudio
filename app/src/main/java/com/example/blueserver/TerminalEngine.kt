@@ -53,87 +53,107 @@ class TerminalEngine(
     val trimmed = rawCommand.trim()
     if (trimmed.isEmpty()) return TerminalCommandOutput(rawCommand, "")
 
+    val hasShellOperators =
+      trimmed.contains('|') ||
+        trimmed.contains('>') ||
+        trimmed.contains('<') ||
+        trimmed.contains("&&") ||
+        trimmed.contains("||") ||
+        trimmed.contains(';') ||
+        trimmed.contains("$(") ||
+        trimmed.contains('`')
+
     val args = tokenizeArgs(trimmed)
     val cmd = args.firstOrNull()?.lowercase() ?: return TerminalCommandOutput(rawCommand, "")
     val rest = args.drop(1)
 
     val out =
-      when (cmd) {
-        "help", "?" -> ok(trimmed, helpText())
-        "clear" -> TerminalCommandOutput(trimmed, "", clearScreen = true)
-        "pwd" -> {
-          val slug = activeProject?.slug ?: "sin-proyecto"
-          val sub = currentSubDir.trim('/').let { if (it.isEmpty()) "" else "/$it" }
-          ok(trimmed, "~/$slug$sub")
-        }
-        "ls", "dir" -> handleLs(trimmed, activeProject, currentSubDir, rest.firstOrNull())
-        "cd" -> handleCd(trimmed, activeProject, currentSubDir, rest.firstOrNull(), onUpdateSubDir)
-        "mkdir" -> handleMkdir(trimmed, activeProject, currentSubDir, rest.firstOrNull())
-        "touch" -> handleTouch(trimmed, activeProject, currentSubDir, rest.firstOrNull())
-        "cat" -> handleCat(trimmed, activeProject, currentSubDir, rest.firstOrNull())
-        "write" -> handleWrite(trimmed, activeProject, currentSubDir, rest)
-        "rm" -> handleRm(trimmed, activeProject, currentSubDir, rest.firstOrNull())
-        "cp" -> handleCp(trimmed, activeProject, currentSubDir, rest)
-        "mv" -> handleMv(trimmed, activeProject, currentSubDir, rest)
-        "grep" -> handleGrep(trimmed, activeProject, currentSubDir, rest)
-        "zip" -> handleZip(trimmed, activeProject, rest.firstOrNull())
-        "unzip" -> handleUnzip(trimmed, activeProject, rest.firstOrNull())
-        "python", "py" -> handlePython(trimmed, activeProject, currentSubDir, rest)
-        "js", "node" -> handleJs(trimmed, activeProject, currentSubDir, rest)
-        "sqlite", "sql" -> handleSqlite(trimmed, activeProject, rest)
-        "tables" -> handleTables(trimmed, activeProject)
-        "servers", "ps" -> handleServers(trimmed)
-        "start" -> {
-          val key = rest.firstOrNull() ?: return err(trimmed, "Uso: start <puerto|id>")
-          ok(trimmed, onStartServerByPortOrId(key))
-        }
-        "stop" -> {
-          val key = rest.firstOrNull() ?: return err(trimmed, "Uso: stop <puerto|id>")
-          ok(trimmed, onStopServerByPortOrId(key))
-        }
-        "curl" -> handleCurl(trimmed, rest.firstOrNull())
-        "bots" -> handleBots(trimmed)
-        "run-bot" -> handleRunBot(trimmed, rest.firstOrNull())
-        "peers" -> handlePeers(trimmed)
-        "cluster" -> ok(trimmed, getClusterSummary())
-        "elect" -> ok(trimmed, onElectLeader())
-        "transfer-leader" -> {
-          val target = rest.firstOrNull() ?: return err(trimmed, "Uso: transfer-leader <nodeId>")
-          ok(trimmed, onTransferLeader(target))
-        }
-        "sync-projects" -> ok(trimmed, onSyncClusterProjects())
-        "remote" -> {
-          val target = rest.firstOrNull()
-          val remoteCmd = rest.drop(1).joinToString(" ")
-          if (target.isNullOrBlank() || remoteCmd.isBlank()) {
-            err(trimmed, "Uso: remote <nodeId_o_prefijo> <comando>")
-          } else {
-            onRemoteCommand(target, remoteCmd)
+      if (hasShellOperators && cmd != "sqlite" && cmd != "sql" && cmd != "python" && cmd != "py" && cmd != "js" && cmd != "node" && cmd != "ai" && cmd != "ia" && cmd != "remote") {
+        runRealShell(trimmed, activeProject, currentSubDir)
+      } else {
+        when (cmd) {
+          "help", "?" -> ok(trimmed, helpText())
+          "clear" -> TerminalCommandOutput(trimmed, "", clearScreen = true)
+          "pwd" -> {
+            val slug = activeProject?.slug ?: "sin-proyecto"
+            val sub = currentSubDir.trim('/').let { if (it.isEmpty()) "" else "/$it" }
+            val realDir =
+              activeProject?.let {
+                runCatching {
+                  sandboxManager.resolveSafe(sandboxManager.getProjectDir(it), currentSubDir).absolutePath
+                }.getOrNull()
+              }
+            ok(trimmed, if (realDir != null) "~/$slug$sub ($realDir)" else "~/$slug$sub")
           }
-        }
-        "echo" -> ok(trimmed, rest.joinToString(" "))
-        "deps" ->
-          ok(
-            trimmed,
-            "Módulos integrados offline (sin internet):\n• Python ligero: math, json, sqlite3, fs, bluenet\n• JavaScript: ES6 WebView + BlueServer(sqlite, api, readFile, writeFile, sendMessage)\n• SQLite: SQLiteDatabase nativo por proyecto\n• ZIP: java.util.zip nativo + envío Bluetooth\n• IA Local + Control Teléfono/App",
-          )
-        "ai", "ia" -> {
-          val prompt = rest.joinToString(" ").trim()
-          if (prompt.isBlank()) {
-            err(trimmed, "Uso: ai <pregunta o instrucción> (ej. ai estado de la app)")
-          } else {
-            val handler = aiBridgeHandler
-            if (handler == null) err(trimmed, "BlueAI no está inicializado todavía.")
-            else ok(trimmed, handler(prompt))
+          "cd" -> handleCd(trimmed, activeProject, currentSubDir, rest.firstOrNull(), onUpdateSubDir)
+          "sh", "bash" -> runRealShell(trimmed, activeProject, currentSubDir)
+          "zip" -> handleZip(trimmed, activeProject, rest.firstOrNull())
+          "unzip" -> handleUnzip(trimmed, activeProject, rest.firstOrNull())
+          "python", "py" -> handlePython(trimmed, activeProject, currentSubDir, rest)
+          "js", "node" -> handleJs(trimmed, activeProject, currentSubDir, rest)
+          "sqlite", "sql" -> handleSqlite(trimmed, activeProject, rest)
+          "tables" -> handleTables(trimmed, activeProject)
+          "servers" -> handleServers(trimmed)
+          "ps" -> {
+            if (rest.isNotEmpty()) runRealShell(trimmed, activeProject, currentSubDir)
+            else handleServers(trimmed)
           }
-        }
-        else -> {
-          val handled = deviceAndAppController.handleDeviceOrAppCommand(cmd, rest)
-          if (handled != null) {
-            if (handled.first == 0) ok(trimmed, handled.second)
-            else err(trimmed, handled.second)
-          } else {
-            err(trimmed, "Comando desconocido: '$cmd'. Escribe 'help' para ver comandos reales.")
+          "start" -> {
+            val key = rest.firstOrNull() ?: return err(trimmed, "Uso: start <puerto|id>")
+            ok(trimmed, onStartServerByPortOrId(key))
+          }
+          "stop" -> {
+            val key = rest.firstOrNull() ?: return err(trimmed, "Uso: stop <puerto|id>")
+            ok(trimmed, onStopServerByPortOrId(key))
+          }
+          "curl" -> handleCurl(trimmed, rest.firstOrNull())
+          "bots" -> handleBots(trimmed)
+          "run-bot" -> handleRunBot(trimmed, rest.firstOrNull())
+          "peers" -> handlePeers(trimmed)
+          "cluster" -> ok(trimmed, getClusterSummary())
+          "elect" -> ok(trimmed, onElectLeader())
+          "transfer-leader" -> {
+            val target = rest.firstOrNull() ?: return err(trimmed, "Uso: transfer-leader <nodeId>")
+            ok(trimmed, onTransferLeader(target))
+          }
+          "sync-projects" -> ok(trimmed, onSyncClusterProjects())
+          "remote" -> {
+            val target = rest.firstOrNull()
+            val remoteCmd = rest.drop(1).joinToString(" ")
+            if (target.isNullOrBlank() || remoteCmd.isBlank()) {
+              err(trimmed, "Uso: remote <nodeId_o_prefijo> <comando>")
+            } else {
+              onRemoteCommand(target, remoteCmd)
+            }
+          }
+          "write" -> handleWrite(trimmed, activeProject, currentSubDir, rest)
+          "deps" ->
+            ok(
+              trimmed,
+              "Entornos reales disponibles en este dispositivo:\n• Shell Android (/system/bin/sh): comandos POSIX, tuberías (|), redirecciones (>, >>) y scripts .sh dentro del sandbox\n• Python integrado (subconjunto Python 3): math, json, sqlite3, fs, bluenet\n• JavaScript real (motor WebView ES6): BlueServer(sqlite, api, readFile, writeFile, sendMessage)\n• SQLite real: android.database.sqlite por proyecto\n• ZIP real + transferencia Bluetooth\n• IA Local + control de dispositivo/app",
+            )
+          "ai", "ia" -> {
+            val prompt = rest.joinToString(" ").trim()
+            if (prompt.isBlank()) {
+              err(trimmed, "Uso: ai <pregunta o instrucción> (ej. ai estado de la app)")
+            } else {
+              val handler = aiBridgeHandler
+              if (handler == null) err(trimmed, "BlueAI no está inicializado todavía.")
+              else ok(trimmed, handler(prompt))
+            }
+          }
+          else -> {
+            val handled = deviceAndAppController.handleDeviceOrAppCommand(cmd, rest)
+            if (handled != null) {
+              if (handled.first == 0) ok(trimmed, handled.second)
+              else err(trimmed, handled.second)
+            } else if (cmd.startsWith("./") && cmd.endsWith(".sh")) {
+              runRealShell("sh $trimmed", activeProject, currentSubDir)
+            } else if (cmd == "ls" && rest.isEmpty()) {
+              handleLs(trimmed, activeProject, currentSubDir, null)
+            } else {
+              runRealShell(trimmed, activeProject, currentSubDir)
+            }
           }
         }
       }
@@ -168,6 +188,24 @@ class TerminalEngine(
       }
     }
     return stack.joinToString("/")
+  }
+
+  private suspend fun runRealShell(
+    command: String,
+    project: ServerProjectEntity?,
+    subDir: String,
+  ): TerminalCommandOutput {
+    val projDir =
+      project?.let { sandboxManager.getProjectDir(it) } ?: sandboxManager.rootDir
+    val workDir =
+      runCatching { sandboxManager.resolveSafe(projDir, subDir) }.getOrDefault(projDir)
+    val res = AndroidShellRunner.runCommand(command, projDir, workDir)
+    return TerminalCommandOutput(
+      command = command,
+      stdout = res.stdout,
+      stderr = res.stderr,
+      exitCode = if (res.success) 0 else 1,
+    )
   }
 
   private fun handleLs(
@@ -527,12 +565,13 @@ class TerminalEngine(
   private fun helpText(): String =
     """
     Comandos disponibles en BlueServer Terminal:
-    • Archivos: ls, cd, pwd, mkdir, touch, cat, write, rm, cp, mv, grep, zip, unzip
-    • Motores: python <file.py>, js <file.js>, sqlite "<SQL>", tables, deps
+    • Shell real (/system/bin/sh): ls -la, cd, pwd, mkdir -p, touch, cat, rm, cp, mv, grep, find, head, tail, wc, echo > archivo, tuberías (|), sh script.sh, uname -a, date, df -h, sha256sum, base64
+    • Motores: python <file.py>, js <file.js>, sh <file.sh>, sqlite "<SQL>", tables, deps
+    • Escritura rápida y ZIP: write <archivo> <contenido>, zip [nombre], unzip <archivo.zip>
     • Servidores & Bots: servers, ps, start <puerto>, stop <puerto>, curl :8080/api/status, bots, run-bot <nombre>
     • Clúster Bluetooth: peers, cluster, elect, transfer-leader <nodeId>, sync-projects, remote <nodeId> <cmd>
     • Teléfono: sysinfo, battery, storage, vibrate [ms], volume [get|up|down|mute|media N], flashlight [on|off|toggle], clipboard [read|copy TXT], tts "TXT", notify "T" "M", open-settings [bt|wifi|app]
     • Control App: app status, app nav <destino>, app bt <scan|wait|connect|disconnect>, app chat <contacto> "msg", app sos "msg", app sync
-    • IA Local: ai <pregunta o instrucción> | echo, clear, help
+    • IA Local: ai <pregunta o instrucción> | clear, help
     """.trimIndent()
 }

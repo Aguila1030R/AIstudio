@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -69,6 +70,8 @@ import com.example.blueserver.BlueServerCoordinator
 import com.example.blueserver.BlueServerJsBridge
 import com.example.blueserver.BlueServerPreviewWebViewClient
 import com.example.blueserver.ClusterNodeInfo
+import com.example.blueserver.PreviewKind
+import com.example.blueserver.ProjectPreviewResolver
 import com.example.blueserver.ProjectSandboxManager
 import com.example.blueserver.ProjectSqliteManager
 import com.example.blueserver.ScriptExecutionResult
@@ -106,18 +109,24 @@ fun TerminalSubTabView(
   onOpenAiTab: (() -> Unit)? = null,
 ) {
   var commandInput by remember { mutableStateOf("") }
+  val listState = rememberLazyListState()
+  LaunchedEffect(history.size) {
+    if (history.isNotEmpty()) {
+      listState.animateScrollToItem(history.lastIndex)
+    }
+  }
   val quickCmds =
     listOf(
-      "help",
+      "ls -la",
+      "pwd",
+      "uname -a",
+      "date",
       "sysinfo",
       "battery",
-      "app status",
-      "ls",
       "ps",
       "tables",
       "peers",
-      "cluster",
-      "ai ¿Qué puedo hacer aquí?",
+      "help",
       "clear",
     )
 
@@ -184,6 +193,7 @@ fun TerminalSubTabView(
       modifier = Modifier.weight(1f).fillMaxWidth().testTag("terminal_output_surface"),
     ) {
       LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().padding(12.dp),
         reverseLayout = false,
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -192,7 +202,7 @@ fun TerminalSubTabView(
           item {
             Text(
               text =
-                "BlueServer Terminal listo en ~/${activeProject?.slug ?: "proyecto"}.\nPrueba 'help', 'ls', 'python main.py', 'sqlite \"SELECT 1;\"' o 'remote <nodo> ls'.",
+                "Shell real Android (/system/bin/sh) + BlueServer listo en ~/${activeProject?.slug ?: "proyecto"}.\nPrueba 'ls -la', 'uname -a', 'echo hola > nota.txt', 'python main.py', 'sh script.sh' o 'help'.",
               fontFamily = FontFamily.Monospace,
               fontSize = 12.sp,
               color = TextMuted,
@@ -293,6 +303,7 @@ fun RunnerAndBotsSubTabView(
   onToggleBot: (AutomationBotEntity) -> Unit,
   onRunBotNow: (AutomationBotEntity) -> Unit,
   onDeleteBot: (String) -> Unit,
+  onOpenPreviewForProject: ((ServerProjectEntity) -> Unit)? = null,
 ) {
   val files =
     remember(activeProject?.projectId, activeProject?.updatedAt) {
@@ -377,18 +388,32 @@ fun RunnerAndBotsSubTabView(
           modifier = Modifier.fillMaxWidth().testTag("runner_code_editor"),
         )
         Spacer(Modifier.height(8.dp))
-        Button(
-          onClick = {
-            if (selectedFile.isNotBlank()) {
-              onRunFile(activeProject, selectedFile, editorText)
-            }
-          },
-          modifier = Modifier.fillMaxWidth().testTag("runner_execute_button"),
-          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-          Spacer(Modifier.width(6.dp))
-          Text("Guardar y ejecutar ($selectedFile)")
+          Button(
+            onClick = {
+              if (selectedFile.isNotBlank()) {
+                onRunFile(activeProject, selectedFile, editorText)
+              }
+            },
+            modifier = Modifier.weight(1f).testTag("runner_execute_button"),
+            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+          ) {
+            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+            Spacer(Modifier.width(6.dp))
+            Text("Ejecutar", maxLines = 1)
+          }
+          if (onOpenPreviewForProject != null) {
+            OutlinedButton(
+              onClick = { onOpenPreviewForProject(activeProject) },
+              modifier = Modifier.testTag("runner_open_preview_button"),
+              border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f)),
+            ) {
+              Text("Vista Previa", color = CyanAccent, maxLines = 1)
+            }
+          }
         }
       }
 
@@ -535,7 +560,16 @@ fun RunnerAndBotsSubTabView(
           onClick = {
             val clean = fileName.trim()
             if (clean.isNotBlank()) {
-              val template = "# Nuevo archivo $clean\n"
+              val ext = clean.substringAfterLast('.', "").lowercase()
+              val template =
+                when (ext) {
+                  "html", "htm" ->
+                    "<!DOCTYPE html>\n<html lang=\"es\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>$clean</title></head>\n<body style=\"background:#080D18;color:#F1F5F9;font-family:sans-serif;padding:20px;\">\n<h1>$clean</h1>\n<p>Página web lista en BlueServer.</p>\n</body>\n</html>\n"
+                  "js", "mjs" -> "// Script JS $clean\nconsole.log('Hola desde $clean');\n"
+                  "sql" -> "-- Consulta SQL $clean\nSELECT name FROM sqlite_master WHERE type='table';\n"
+                  "sh" -> "#!/system/bin/sh\necho \"Hola desde $clean\"\nuname -a\n"
+                  else -> "# Archivo $clean\nprint('Hola desde $clean')\n"
+                }
               onCreateNewFile(activeProject, clean, template)
               selectedFile = clean
               editorText = template
@@ -612,6 +646,7 @@ fun RunnerAndBotsSubTabView(
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 fun PreviewSubTabView(
+  projects: List<ServerProjectEntity>,
   servers: List<VirtualServerEntity>,
   activeProject: ServerProjectEntity?,
   activePeers: List<ActivePeerUi>,
@@ -619,14 +654,46 @@ fun PreviewSubTabView(
   initialPort: Int,
   initialRemoteNode: String?,
   serverCoordinator: BlueServerCoordinator,
+  onSelectProject: (String) -> Unit,
   onCallVirtualApi: suspend (remoteNodeId: String?, port: Int, method: String, path: String, body: String) -> VirtualHttpResponse,
 ) {
   val scope = rememberCoroutineScope()
   var selectedPort by remember(initialPort) { mutableIntStateOf(initialPort) }
   var selectedRemoteNodeId by remember(initialRemoteNode) { mutableStateOf(initialRemoteNode) }
-  var previewMode by remember { mutableStateOf("WEB") } // WEB | API | SQLITE
+  var useDirectProject by remember(activeProject?.projectId, initialRemoteNode) {
+    mutableStateOf(
+      initialRemoteNode == null &&
+        servers.none { it.projectId == activeProject?.projectId && it.virtualPort == selectedPort }
+    )
+  }
+
+  val resolvedPreview =
+    remember(activeProject?.projectId, activeProject?.updatedAt, selectedRemoteNodeId, selectedPort, useDirectProject) {
+      val targetProject =
+        if (selectedRemoteNodeId != null) {
+          null
+        } else if (useDirectProject) {
+          activeProject
+        } else {
+          val srv = servers.firstOrNull { it.virtualPort == selectedPort }
+          projects.firstOrNull { it.projectId == srv?.projectId } ?: activeProject
+        }
+      val dir = targetProject?.let { serverCoordinator.sandboxManager.getProjectDir(it) }
+      ProjectPreviewResolver.resolve(targetProject, dir, serverCoordinator.sandboxManager)
+    }
+
+  val primaryModeKey =
+    if (selectedRemoteNodeId != null || resolvedPreview.kind == PreviewKind.WEB) "WEB" else "CONSOLE"
+
+  var previewMode by remember(activeProject?.projectId, selectedRemoteNodeId, selectedPort, primaryModeKey) {
+    mutableStateOf(primaryModeKey)
+  }
   var reloadNonce by remember { mutableIntStateOf(0) }
   val consoleLogs = remember { mutableStateListOf<String>() }
+  var scriptConsoleResult by remember(activeProject?.projectId, resolvedPreview.scriptEntryPath) {
+    mutableStateOf<ScriptExecutionResult?>(null)
+  }
+  var isRunningConsole by remember { mutableStateOf(false) }
 
   var apiMethod by remember { mutableStateOf("GET") }
   var apiPath by remember { mutableStateOf("/api/status") }
@@ -636,25 +703,48 @@ fun PreviewSubTabView(
   var sqlQuery by remember { mutableStateOf("SELECT name FROM sqlite_master WHERE type='table';") }
   var sqlOutput by remember { mutableStateOf("") }
 
+  LaunchedEffect(previewMode, activeProject?.projectId, resolvedPreview.scriptEntryPath, reloadNonce) {
+    if (previewMode == "CONSOLE" && activeProject != null) {
+      val scriptFile = resolvedPreview.scriptEntryPath
+      if (!scriptFile.isNullOrBlank()) {
+        isRunningConsole = true
+        scriptConsoleResult =
+          runCatching { serverCoordinator.runProjectFile(activeProject, scriptFile, null) }
+            .getOrElse {
+              ScriptExecutionResult(false, "", it.message ?: "Error ejecutando $scriptFile")
+            }
+        isRunningConsole = false
+      }
+    }
+  }
+
   Column(
     modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    // Source selector: Local server ports + Remote connected cluster ports
+    // Source selector: Projects (direct Web/Console preview) + Remote cluster ports
     Row(
       modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
       horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      servers.forEach { srv ->
-        val selected = selectedRemoteNodeId == null && selectedPort == srv.virtualPort
+      projects.forEach { proj ->
+        val srv = servers.firstOrNull { it.projectId == proj.projectId }
+        val selected = selectedRemoteNodeId == null && activeProject?.projectId == proj.projectId
         FilterChip(
           selected = selected,
           onClick = {
             selectedRemoteNodeId = null
-            selectedPort = srv.virtualPort
+            onSelectProject(proj.projectId)
+            if (srv != null) {
+              selectedPort = srv.virtualPort
+              useDirectProject = false
+            } else {
+              useDirectProject = true
+            }
+            consoleLogs.clear()
             reloadNonce++
           },
-          label = { Text("Local :${srv.virtualPort}") },
+          label = { Text(if (srv != null) "${proj.name} :${srv.virtualPort}" else proj.name) },
         )
       }
       clusterNodes
@@ -668,6 +758,8 @@ fun PreviewSubTabView(
               onClick = {
                 selectedRemoteNodeId = node.nodeId
                 selectedPort = port
+                useDirectProject = false
+                consoleLogs.clear()
                 reloadNonce++
               },
               label = { Text("${node.displayName} :$port") },
@@ -676,16 +768,23 @@ fun PreviewSubTabView(
         }
     }
 
-    // Mode selector: WEB / API / SQLITE
+    // Mode selector: Web (or Consola for non-web scripts), API JSON, SQLite
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      listOf("WEB" to "Web", "API" to "API JSON", "SQLITE" to "SQLite").forEach { (key, label) ->
+      val modeItems =
+        if (primaryModeKey == "WEB") {
+          listOf("WEB" to "Vista Web", "API" to "API JSON", "SQLITE" to "SQLite")
+        } else {
+          listOf("CONSOLE" to "Consola", "API" to "API JSON", "SQLITE" to "SQLite")
+        }
+      modeItems.forEach { (key, label) ->
         FilterChip(
           selected = previewMode == key,
           onClick = { previewMode = key },
+          modifier = Modifier.testTag("preview_mode_${key.lowercase()}"),
           label = { Text(label) },
         )
       }
@@ -703,12 +802,28 @@ fun PreviewSubTabView(
           border = BorderStroke(1.dp, MidnightOutline),
           modifier = Modifier.weight(1f).fillMaxWidth().testTag("preview_webview_container"),
         ) {
+          val projForDirect =
+            if (selectedRemoteNodeId == null) {
+              if (useDirectProject) {
+                activeProject
+              } else {
+                val srv = servers.firstOrNull { it.virtualPort == selectedPort }
+                if (srv == null || srv.status != com.example.data.local.VirtualServerStatus.RUNNING.name) {
+                  projects.firstOrNull { it.projectId == srv?.projectId } ?: activeProject
+                } else {
+                  null
+                }
+              }
+            } else {
+              null
+            }
           val projDir =
             activeProject?.let { serverCoordinator.sandboxManager.getProjectDir(it) }
               ?: serverCoordinator.sandboxManager.rootDir
           val latestProjDir by rememberUpdatedState(projDir)
           val latestPort by rememberUpdatedState(selectedPort)
-          val renderKey = "${selectedRemoteNodeId.orEmpty()}|$selectedPort|$reloadNonce"
+          val renderKey =
+            "${selectedRemoteNodeId.orEmpty()}|${projForDirect?.projectId.orEmpty()}|$selectedPort|$reloadNonce"
           AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -734,9 +849,12 @@ fun PreviewSubTabView(
                     onLog = { consoleLogs.add(it) },
                     onApiCall = { m, p, b ->
                       kotlinx.coroutines.runBlocking {
-                        serverCoordinator.httpRouter.handleRequest(
-                          VirtualHttpRequest(m, latestPort, p, b)
-                        ).bodyText
+                        val req = VirtualHttpRequest(m, latestPort, p, b)
+                        if (projForDirect != null) {
+                          serverCoordinator.httpRouter.handleDirectProjectRequest(projForDirect, req).bodyText
+                        } else {
+                          serverCoordinator.httpRouter.handleRequest(req).bodyText
+                        }
                       }
                     },
                   ),
@@ -757,6 +875,7 @@ fun PreviewSubTabView(
                     remoteFetcher = { nid, port, path ->
                       serverCoordinator.fetchRemoteHttp(nid, port, "GET", path)
                     },
+                    directProject = projForDirect,
                   )
                 tag = renderKey
                 loadUrl("https://blueserver.local/?r=$reloadNonce")
@@ -772,6 +891,7 @@ fun PreviewSubTabView(
                     remoteFetcher = { nid, port, path ->
                       serverCoordinator.fetchRemoteHttp(nid, port, "GET", path)
                     },
+                    directProject = projForDirect,
                   )
                 webView.tag = renderKey
                 webView.loadUrl("https://blueserver.local/?r=$reloadNonce")
@@ -787,12 +907,132 @@ fun PreviewSubTabView(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Text(
-              text = consoleLogs.takeLast(3).joinToString("\n"),
+              text = consoleLogs.takeLast(4).joinToString("\n"),
               fontFamily = FontFamily.Monospace,
               fontSize = 11.sp,
               color = CyanAccent,
               modifier = Modifier.padding(8.dp),
             )
+          }
+        }
+      }
+
+      "CONSOLE" -> {
+        val scriptName = resolvedPreview.scriptEntryPath.orEmpty()
+        Column(
+          modifier = Modifier.weight(1f).fillMaxWidth().testTag("preview_console_container"),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = if (scriptName.isNotBlank()) "Consola • $scriptName" else "Consola del proyecto",
+              style = MaterialTheme.typography.titleSmall,
+              color = Color.White,
+            )
+            Button(
+              onClick = { reloadNonce++ },
+              enabled = !isRunningConsole && scriptName.isNotBlank(),
+              colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+              modifier = Modifier.testTag("preview_console_run_button"),
+            ) {
+              Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(if (isRunningConsole) "Ejecutando…" else "Ejecutar")
+            }
+          }
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF050811),
+            border =
+              BorderStroke(
+                1.dp,
+                when {
+                  scriptConsoleResult == null -> MidnightOutline
+                  scriptConsoleResult?.success == true -> StatusConnected.copy(alpha = 0.5f)
+                  else -> StatusDisconnected
+                },
+              ),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+          ) {
+            LazyColumn(
+              modifier = Modifier.fillMaxSize().padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              item {
+                val res = scriptConsoleResult
+                when {
+                  scriptName.isBlank() ->
+                    Text(
+                      text = "Este proyecto no contiene ningún archivo HTML ni script ejecutable.",
+                      fontFamily = FontFamily.Monospace,
+                      fontSize = 12.sp,
+                      color = TextMuted,
+                    )
+                  isRunningConsole ->
+                    Text(
+                      text = "$ ejecutando $scriptName…",
+                      fontFamily = FontFamily.Monospace,
+                      fontSize = 12.sp,
+                      color = CyanAccent,
+                    )
+                  res == null ->
+                    Text(
+                      text = "Pulsa Ejecutar para correr $scriptName y ver su salida aquí.",
+                      fontFamily = FontFamily.Monospace,
+                      fontSize = 12.sp,
+                      color = TextMuted,
+                    )
+                  else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text(
+                        text =
+                          if (res.success) "$ $scriptName  [OK • ${res.durationMs}ms]"
+                          else "$ $scriptName  [ERROR • ${res.durationMs}ms]",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (res.success) StatusConnected else StatusDisconnected,
+                      )
+                      if (res.stdout.isNotBlank()) {
+                        Text(
+                          text = res.stdout,
+                          fontFamily = FontFamily.Monospace,
+                          fontSize = 12.sp,
+                          color = Color.White,
+                        )
+                      }
+                      if (res.returnValue.isNotBlank()) {
+                        Text(
+                          text = "→ ${res.returnValue}",
+                          fontFamily = FontFamily.Monospace,
+                          fontSize = 12.sp,
+                          color = CyanAccent,
+                        )
+                      }
+                      if (res.stderr.isNotBlank()) {
+                        Text(
+                          text = res.stderr,
+                          fontFamily = FontFamily.Monospace,
+                          fontSize = 12.sp,
+                          color = StatusDisconnected,
+                        )
+                      }
+                      if (res.stdout.isBlank() && res.returnValue.isBlank() && res.stderr.isBlank()) {
+                        Text(
+                          text = "(Finalizó sin salida en consola)",
+                          fontFamily = FontFamily.Monospace,
+                          fontSize = 12.sp,
+                          color = TextMuted,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

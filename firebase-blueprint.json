@@ -1,0 +1,94 @@
+{
+  "entities": {
+    "CoverageNode": {
+      "title": "CoverageNode",
+      "description": "Public, non-PII Bluetooth coverage and bridge topology telemetry published optionally by a user so the worldwide coverage map displays real reach and bridge links.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Authenticated Firebase Auth UID owning this node document (matches document ID)."
+        },
+        "meshNodeId": {
+          "type": "string",
+          "description": "Local BlueChat mesh identifier used to correlate bridge links between nodes."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public device alias shown on the map and ranking (1 to 40 characters)."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["PUBLIC"],
+          "description": "Publication visibility scope; only PUBLIC entries appear on the worldwide map."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "WGS84 latitude in degrees (-90 to 90)."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "WGS84 longitude in degrees (-180 to 180)."
+        },
+        "localRadiusMeters": {
+          "type": "integer",
+          "description": "Estimated total coverage radius in meters (10 to 500000)."
+        },
+        "bridgeNodesCount": {
+          "type": "integer",
+          "description": "Number of connected Bluetooth bridge nodes (0 to 500)."
+        },
+        "maxHopCount": {
+          "type": "integer",
+          "description": "Maximum multi-hop chain depth reported by this node (0 to 100)."
+        },
+        "coverageAreaKm2": {
+          "type": "number",
+          "description": "Estimated coverage area in square kilometers (0 to 800000)."
+        },
+        "longRangePhy": {
+          "type": "boolean",
+          "description": "Whether the device reports BLE Coded PHY long-range hardware capability."
+        },
+        "connectedNodeIds": {
+          "type": "array",
+          "description": "Bounded list (max 20) of meshNodeIds currently linked as Bluetooth bridges."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp set on document creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on each periodic publish via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "meshNodeId",
+        "displayName",
+        "visibility",
+        "latitude",
+        "longitude",
+        "localRadiusMeters",
+        "bridgeNodesCount",
+        "maxHopCount",
+        "coverageAreaKm2",
+        "longRangePhy",
+        "connectedNodeIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/coverage_nodes/{nodeId}": {
+      "schema": {
+        "$ref": "#/entities/CoverageNode"
+      },
+      "description": "Worldwide public Bluetooth coverage nodes. Readable worldwide when visibility == 'PUBLIC'; writable only by the authenticated owner whose UID equals {nodeId}."
+    }
+  }
+}

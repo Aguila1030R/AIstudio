@@ -109,6 +109,14 @@ class BluetoothBridgeCoordinator(
     scope.cancel()
   }
 
+  fun canRelayTrafficFrom(originNodeId: String): Boolean =
+    when (currentMode) {
+      BridgeMode.ON -> true
+      BridgeMode.MANUAL ->
+        originNodeId.isNotBlank() && authorizedRequestersMap.containsKey(originNodeId)
+      BridgeMode.OFF -> false
+    }
+
   fun setBridgeMode(newMode: BridgeMode) {
     val previous = currentMode
     currentMode = newMode

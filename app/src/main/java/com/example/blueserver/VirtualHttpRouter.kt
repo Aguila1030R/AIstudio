@@ -117,6 +117,58 @@ class VirtualHttpRouter(
     return serveStaticFile(project, projectDir, cleanPath)
   }
 
+  /**
+   * Serves a project directly for offline WebView preview without requiring a
+   * virtual server port to be toggled ON first.
+   */
+  suspend fun handleDirectProjectRequest(
+    project: ServerProjectEntity,
+    req: VirtualHttpRequest,
+  ): VirtualHttpResponse {
+    val projectDir = sandboxManager.getProjectDir(project)
+    val cleanPath = req.path.substringBefore('?').ifBlank { "/" }
+    val queryString = req.path.substringAfter('?', "")
+
+    if (cleanPath == "/api/status") {
+      val tables = sqliteManager.listTables(projectDir)
+      val files = sandboxManager.listAllRelativeFiles(projectDir)
+      val payload =
+        JSONObject().apply {
+          put("ok", true)
+          put("project", project.name)
+          put("runtime", project.runtimeType)
+          put("nodeId", localNodeId)
+          put("directPreview", true)
+          put("sqliteTables", JSONArray(tables))
+          put("files", JSONArray(files))
+        }
+      return VirtualHttpResponse(
+        200,
+        "application/json",
+        payload.toString(2).toByteArray(StandardCharsets.UTF_8),
+      )
+    }
+
+    if (cleanPath == "/api/sqlite") {
+      val sql =
+        extractSqlFromRequest(req.body, queryString)
+          ?: return jsonError(400, "Envía SQL en el cuerpo JSON {\"sql\":\"...\"} o ?sql=...")
+      val res = sqliteManager.executeSql(projectDir, sql)
+      return VirtualHttpResponse(
+        if (res.success) 200 else 400,
+        "application/json",
+        res.toJsonString().toByteArray(StandardCharsets.UTF_8),
+      )
+    }
+
+    if (cleanPath.startsWith("/api/")) {
+      onBotApiTrigger(project.projectId, req.method, cleanPath, req.body)
+      return handleDynamicApiRoute(project, projectDir, req, cleanPath)
+    }
+
+    return serveStaticFile(project, projectDir, cleanPath)
+  }
+
   private suspend fun handleDynamicApiRoute(
     project: ServerProjectEntity,
     projectDir: File,
@@ -199,10 +251,42 @@ class VirtualHttpRouter(
     cleanPath: String,
   ): VirtualHttpResponse {
     val requestedRel =
-      if (cleanPath == "/") project.entryFile.ifBlank { "index.html" } else cleanPath.trimStart('/')
-    val target =
+      if (cleanPath == "/") {
+        val resolved = ProjectPreviewResolver.resolve(project, projectDir, sandboxManager)
+        if (resolved.htmlEntryPath != null) {
+          resolved.htmlEntryPath
+        } else {
+          return VirtualHttpResponse(
+            200,
+            "text/html",
+            """
+            <html><body style="background:#080D18;color:#F1F5F9;font-family:sans-serif;padding:24px;">
+            <h2 style="margin-top:0;">Proyecto de script (${project.name})</h2>
+            <p style="color:#94A3B8;">Este proyecto no tiene una página HTML. Ábrelo en modo <strong>Consola</strong> para ejecutarlo y ver su salida.</p>
+            </body></html>
+            """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+          )
+        }
+      } else {
+        cleanPath.trimStart('/')
+      }
+
+    var target =
       runCatching { sandboxManager.resolveSafe(projectDir, requestedRel) }.getOrNull()
         ?: return jsonError(403, "Ruta fuera del sandbox bloqueada")
+
+    // If web entry lives in a subfolder (e.g. dist/index.html), resolve relative assets from there
+    if (!target.exists() || !target.isFile) {
+      val resolved = ProjectPreviewResolver.resolve(project, projectDir, sandboxManager)
+      val htmlDir = resolved.htmlEntryPath?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() }
+      if (htmlDir != null && cleanPath != "/") {
+        val fallbackTarget =
+          runCatching { sandboxManager.resolveSafe(projectDir, "$htmlDir/$requestedRel") }.getOrNull()
+        if (fallbackTarget != null && fallbackTarget.exists() && fallbackTarget.isFile) {
+          target = fallbackTarget
+        }
+      }
+    }
 
     if (!target.exists() || !target.isFile) {
       return VirtualHttpResponse(
@@ -217,8 +301,9 @@ class VirtualHttpRouter(
       )
     }
 
+    val relPath = target.canonicalFile.relativeTo(projectDir.canonicalFile).path.replace(File.separatorChar, '/')
     val mime = mimeForFileName(target.name)
-    val bytes = sandboxManager.readBytesFile(projectDir, requestedRel)
+    val bytes = sandboxManager.readBytesFile(projectDir, relPath)
     return VirtualHttpResponse(200, mime, bytes)
   }
 
@@ -260,8 +345,12 @@ class VirtualHttpRouter(
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
         "svg" -> "image/svg+xml"
-        "py" -> "text/plain"
-        "sql" -> "text/plain"
+        "ico" -> "image/x-icon"
+        "woff" -> "font/woff"
+        "woff2" -> "font/woff2"
+        "wasm" -> "application/wasm"
+        "xml" -> "application/xml"
+        "py", "sql", "sh", "txt", "md" -> "text/plain"
         else -> "text/plain"
       }
   }
@@ -275,6 +364,7 @@ class BlueServerPreviewWebViewClient(
   private val remoteNodeId: String?,
   private val localRouter: VirtualHttpRouter,
   private val remoteFetcher: suspend (nodeId: String, port: Int, path: String) -> VirtualHttpResponse,
+  private val directProject: ServerProjectEntity? = null,
 ) : WebViewClient() {
 
   override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -307,12 +397,11 @@ class BlueServerPreviewWebViewClient(
       }
 
     val res = runBlocking {
-      if (remoteNodeId.isNullOrBlank()) {
-        localRouter.handleRequest(
-          VirtualHttpRequest(method = request.method ?: "GET", port = port, path = rawPath)
-        )
-      } else {
-        remoteFetcher(remoteNodeId, port, rawPath)
+      val req = VirtualHttpRequest(method = request.method ?: "GET", port = port, path = rawPath)
+      when {
+        !remoteNodeId.isNullOrBlank() -> remoteFetcher(remoteNodeId, port, rawPath)
+        directProject != null -> localRouter.handleDirectProjectRequest(directProject, req)
+        else -> localRouter.handleRequest(req)
       }
     }
 

@@ -251,6 +251,7 @@ fun ServerScreen(
             onToggleServerRemote = onToggleServerRemote,
             onDeleteServer = onDeleteServer,
             onOpenInPreview = { srv ->
+              onSelectProject(srv.projectId)
               previewTargetPort = srv.virtualPort
               previewTargetRemoteNode = null
               onSelectSubTab(BlueServerSubTab.PREVIEW)
@@ -287,9 +288,17 @@ fun ServerScreen(
             onToggleBot = onToggleBot,
             onRunBotNow = onRunBotNow,
             onDeleteBot = onDeleteBot,
+            onOpenPreviewForProject = { proj ->
+              onSelectProject(proj.projectId)
+              val srv = servers.firstOrNull { it.projectId == proj.projectId }
+              if (srv != null) previewTargetPort = srv.virtualPort
+              previewTargetRemoteNode = null
+              onSelectSubTab(BlueServerSubTab.PREVIEW)
+            },
           )
         BlueServerSubTab.PREVIEW ->
           PreviewSubTabView(
+            projects = projects,
             servers = servers,
             activeProject = activeProject,
             activePeers = activePeers,
@@ -297,6 +306,7 @@ fun ServerScreen(
             initialPort = previewTargetPort,
             initialRemoteNode = previewTargetRemoteNode,
             serverCoordinator = serverCoordinator,
+            onSelectProject = onSelectProject,
             onCallVirtualApi = onCallVirtualApi,
           )
         BlueServerSubTab.CLUSTER ->

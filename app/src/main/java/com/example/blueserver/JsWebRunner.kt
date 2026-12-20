@@ -146,10 +146,24 @@ class JsWebRunner(private val context: Context) {
                 })();
                 """.trimIndent()
 
-              webView.evaluateJavascript(wrapped) { raw ->
-                val decoded = unquoteJsString(raw)
-                done.complete(decoded)
-              }
+              var executed = false
+              webView.webViewClient =
+                object : android.webkit.WebViewClient() {
+                  override fun onPageFinished(view: WebView?, url: String?) {
+                    if (executed) return
+                    executed = true
+                    webView.evaluateJavascript(wrapped) { raw ->
+                      if (!done.isCompleted) done.complete(unquoteJsString(raw))
+                    }
+                  }
+                }
+              webView.loadDataWithBaseURL(
+                "https://blueserver.local/",
+                "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body></body></html>",
+                "text/html",
+                "UTF-8",
+                null,
+              )
               done.await()
             } finally {
               webView.destroy()

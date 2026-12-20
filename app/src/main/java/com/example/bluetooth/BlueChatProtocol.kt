@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -355,6 +356,10 @@ sealed interface BlueChatPacket {
     val pcmBase64: String,
     val isEndBeep: Boolean = false,
     val timestamp: Long = System.currentTimeMillis(),
+    val frameId: String = UUID.randomUUID().toString(),
+    val originNodeId: String = "",
+    val hopCount: Int = 0,
+    val ttl: Int = 5,
   ) : BlueChatPacket
 
   data class CallInvite(
@@ -842,6 +847,10 @@ object BlueChatProtocol {
             put("pcm", packet.pcmBase64)
             if (packet.isEndBeep) put("end", true)
             put("ts", packet.timestamp)
+            put("fid", packet.frameId)
+            if (packet.originNodeId.isNotBlank()) put("orig", packet.originNodeId)
+            if (packet.hopCount > 0) put("hops", packet.hopCount)
+            put("ttl", packet.ttl)
           }
           is BlueChatPacket.CallInvite -> {
             put(KEY_TYPE, TYPE_CALL_INVITE)
@@ -1315,6 +1324,10 @@ object BlueChatProtocol {
           pcmBase64 = json.optString("pcm", ""),
           isEndBeep = json.optBoolean("end", false),
           timestamp = json.optLong("ts", System.currentTimeMillis()),
+          frameId = json.optString("fid").ifBlank { UUID.randomUUID().toString() },
+          originNodeId = json.optString("orig", ""),
+          hopCount = json.optInt("hops", 0),
+          ttl = json.optInt("ttl", 5),
         )
       TYPE_CALL_INVITE ->
         BlueChatPacket.CallInvite(

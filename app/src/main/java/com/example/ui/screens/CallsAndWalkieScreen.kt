@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Radio
@@ -42,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -97,9 +99,15 @@ fun CallsAndWalkieScreen(
   onHangupCall: () -> Unit,
   onToggleMute: () -> Unit,
   onToggleCamera: () -> Unit,
+  onSwitchCamera: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var selectedMode by remember { mutableIntStateOf(if (callState.phase != CallPhase.IDLE) 1 else 0) }
+  LaunchedEffect(callState.phase) {
+    if (callState.phase != CallPhase.IDLE) {
+      selectedMode = 1
+    }
+  }
 
   BlueScreenShell(modifier = modifier) {
     Column(
@@ -258,10 +266,16 @@ fun CallsAndWalkieScreen(
             )
           }
 
+          val relaySummary =
+            when {
+              walkieState.lastHopCount > 0 ->
+                "Canal ${walkieState.channel} • Audio relevado (${walkieState.lastHopCount} salto${if (walkieState.lastHopCount == 1) "" else "s"}) • ${walkieState.relayedFramesReceived} tramas"
+              else -> "Canal ${walkieState.channel} • Audio PCM directo y multisalto Bluetooth"
+            }
           Text(
-            text = "Canal ${walkieState.channel} • Audio PCM directo por Bluetooth",
+            text = relaySummary,
             style = MaterialTheme.typography.labelSmall,
-            color = TextMuted,
+            color = if (walkieState.lastHopCount > 0) StatusConnected else TextMuted,
             modifier = Modifier.padding(bottom = 16.dp),
           )
         }
@@ -275,6 +289,7 @@ fun CallsAndWalkieScreen(
             onHangup = onHangupCall,
             onToggleMute = onToggleMute,
             onToggleCamera = onToggleCamera,
+            onSwitchCamera = onSwitchCamera,
           )
         }
 
@@ -349,6 +364,7 @@ private fun ActiveCallCard(
   onHangup: () -> Unit,
   onToggleMute: () -> Unit,
   onToggleCamera: () -> Unit,
+  onSwitchCamera: () -> Unit,
 ) {
   Surface(
     shape = RoundedCornerShape(24.dp),
@@ -361,13 +377,44 @@ private fun ActiveCallCard(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      if (callState.isVideo && callState.remoteVideoFrame != null) {
-        Image(
-          bitmap = callState.remoteVideoFrame.asImageBitmap(),
-          contentDescription = "Video remoto",
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxWidth().height(190.dp).clip(RoundedCornerShape(16.dp)),
-        )
+      if (callState.isVideo && callState.phase == CallPhase.CONNECTED) {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .height(190.dp)
+              .clip(RoundedCornerShape(16.dp))
+              .background(MidnightSurface),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (callState.remoteVideoFrame != null) {
+            Image(
+              bitmap = callState.remoteVideoFrame.asImageBitmap(),
+              contentDescription = "Video remoto",
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+          } else {
+            Text(
+              text = "Esperando video remoto…",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextMuted,
+            )
+          }
+          if (callState.isCameraEnabled && callState.localVideoFrame != null) {
+            Image(
+              bitmap = callState.localVideoFrame.asImageBitmap(),
+              contentDescription = "Tu cámara",
+              contentScale = ContentScale.Crop,
+              modifier =
+                Modifier.align(Alignment.TopEnd)
+                  .padding(8.dp)
+                  .size(width = 68.dp, height = 92.dp)
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(MidnightSurfaceHigh)
+                  .testTag("call_local_pip"),
+            )
+          }
+        }
       }
 
       Text(
@@ -415,11 +462,25 @@ private fun ActiveCallCard(
             )
           }
           if (callState.isVideo) {
-            IconButton(onClick = onToggleCamera) {
+            IconButton(
+              onClick = onToggleCamera,
+              modifier = Modifier.testTag("call_toggle_camera_button"),
+            ) {
               Icon(
                 imageVector = if (callState.isCameraEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
                 contentDescription = "Cámara",
                 tint = if (callState.isCameraEnabled) CyanAccent else TextMuted,
+              )
+            }
+            IconButton(
+              onClick = onSwitchCamera,
+              enabled = callState.isCameraEnabled,
+              modifier = Modifier.testTag("call_switch_camera_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Cameraswitch,
+                contentDescription = "Cambiar cámara",
+                tint = if (callState.isCameraEnabled) TextPrimary else TextMuted,
               )
             }
           }
